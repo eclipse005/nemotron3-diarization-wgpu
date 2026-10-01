@@ -41,6 +41,10 @@ name = "diarize"
 path = "src/bin/diarize.rs"
 
 [[bin]]
+name = "bench_rtfx"
+path = "src/bin/bench_rtfx.rs"
+
+[[bin]]
 name = "gpu_check"
 path = "src/bin/gpu_check.rs"
 
