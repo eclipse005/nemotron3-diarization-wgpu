@@ -19,29 +19,36 @@
 //!
 //! * [`mel`] — the audio front-end. Ported first because every later stage consumes
 //!   its output, and because it is where three easy-to-miss conventions live.
+//! * [`audio`] — `.wav` / `.npy` waveform reading for the binaries.
 //! * [`config`] — `config.json` / `processor_config.json` and the streaming chunk
 //!   geometry derived from them.
+//! * [`schedule`] — the chunk-window schedule shared by offline and streaming runs.
 //! * [`weights`] — `model.safetensors` loading.
+//! * [`gpu`] — the wgpu backend: `device` (device/queue + staging), `kernels`
+//!   (pipelines + dispatch), `gemm_wgsl` (GEMM shader template + tile picking),
+//!   `shaders/*.wgsl` (fixed shaders) and `bench` (kernel-level probes).
 //! * [`error`] — the crate's error type.
 //!
 //! The remaining modules are engine internals. They are public because the probe
 //! binaries in `src/bin/` are separate crates that drive them directly, matching
 //! the layout used by the sibling `qwen3-asr-wgpu` project.
 
+mod audio;
 mod config;
 mod encoder;
 mod error;
 mod gpu;
-mod gpu_engine;
 mod head;
 mod mel;
 mod model;
 mod npy;
+mod schedule;
 mod segments;
 mod streaming;
 mod tensor;
 mod weights;
 
+pub use audio::read_audio;
 pub use config::{
     load_configs, AudioConfig, FeatureExtractorConfig, HeadConfig, ModelConfig, ModeParams,
     ProcessorConfig, StreamingConfig, StreamingMode,
@@ -51,8 +58,8 @@ pub use mel::{
     frame_count, log_mel, mel_filters, slaney_mel_filterbank, Padding, LOG_ZERO_GUARD_VALUE,
 };
 pub use encoder::Tower;
-pub use gpu_engine::GpuEngine;
-pub use gpu_engine::{
+pub use gpu::GpuEngine;
+pub use gpu::{
     S_ADD, S_ALL, S_ATTN, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_PV, S_QK, S_QKV,
     S_ROPE, S_SM,
 };

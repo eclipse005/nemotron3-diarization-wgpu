@@ -32,9 +32,10 @@ use std::path::Path;
 use crate::config::{ModelConfig, ModeParams, ProcessorConfig, StreamingMode};
 use crate::encoder::Tower;
 use crate::error::Result;
-use crate::gpu_engine::GpuEngine;
+use crate::gpu::GpuEngine;
 use crate::head::Head;
 use crate::mel::{frame_count, log_mel, mel_filters, Padding};
+use crate::schedule::{offline_spans, Inputs};
 use crate::streaming::{CacheConfig, SpeakerCache};
 use crate::weights::Weights;
 
@@ -82,48 +83,8 @@ pub struct Chunk {
     pub lookahead: usize,
 }
 
-/// What the per-chunk loop reads its encoder input from.
-///
-/// Offline and streaming differ only in *where* the embeddings come from: offline
-/// embeds the whole file once and hands out sub-ranges, streaming embeds each chunk as
-/// it arrives. Everything after that is identical.
-enum Inputs<'a> {
-    /// The offline path keeps the **mel** spectrogram, not the embeddings, and
-    /// embeds one window at a time inside the loop. That is what removes the
-    /// length limit: the whole-recording embedder output used to be materialised
-    /// in one GPU buffer, so a long file overflowed it (and the CPU `Vec` with
-    /// it). Every window is at most `chunk_length + chunk_right_context` groups,
-    /// which is what the encoder scratch is sized for anyway.
-    Offline {
-        mel: &'a [f32],
-        /// Frames handed to the embedder, `valid + 1` (see `run_offline`).
-        num_mel_frames: usize,
-        /// Real mel frames; the last encoder group's mask comes from this.
-        valid: usize,
-        /// `(start, end)` encoder-frame ranges, right-context already added.
-        spans: Vec<(usize, usize)>,
-        /// Scored frames of each window, which is `end - start` minus the right context.
-        chunk_frames: Vec<usize>,
-        /// Frames the *whole run* is truncated to, applied after concatenation.
-        total_mel_frames: usize,
-        capture: Option<&'a mut Vec<ChunkTrace>>,
-    },
-    Streaming {
-        /// `(embeddings, scored encoder frames, mel frames)` per chunk.
-        chunks: Vec<(Vec<f32>, usize, usize)>,
-    },
-    /// Diagnostic A/B twin of [`Inputs::Offline`]: the whole recording embedded up
-    /// front. Needs a whole-recording buffer, so it hits the length cap; see
-    /// `OFFLINE_WHOLEFILE`.
-    OfflineWhole {
-        embeds: &'a [f32],
-        mask: &'a [bool],
-        spans: Vec<(usize, usize)>,
-        chunk_frames: Vec<usize>,
-        total_mel_frames: usize,
-        capture: Option<&'a mut Vec<ChunkTrace>>,
-    },
-}
+// The per-chunk loop's input enum lives in [`crate::schedule::Inputs`]; offline
+// and streaming differ only in where the embeddings come from.
 
 pub struct Model {
     pub cfg: ModelConfig,
@@ -265,16 +226,8 @@ impl Model {
         let groups = (valid + 1).div_ceil(sub);
         // `embed_mask = attention_mask[:, ::subsampling]`: frame `g` is valid when its
         // first mel frame `g * sub` is real audio
-        let (chunk_len, right_ctx) = (self.cfg.chunk_length, self.cfg.chunk_right_context);
-        let mut spans = Vec::new();
-        let mut chunk_frames = Vec::new();
-        let mut start = 0usize;
-        while start < groups {
-            let end = (start + chunk_len).min(groups);
-            spans.push((start, (end + right_ctx).min(groups)));
-            chunk_frames.push(end - start);
-            start += chunk_len;
-        }
+        let (spans, chunk_frames) =
+            offline_spans(groups, self.cfg.chunk_length, self.cfg.chunk_right_context);
         let cache = SpeakerCache::new(CacheConfig::offline(&self.cfg), self.hidden_size());
         if std::env::var_os("OFFLINE_WHOLEFILE").is_some() {
             // Diagnostic only: the pre-2026-10-01 shape, kept so the per-window
