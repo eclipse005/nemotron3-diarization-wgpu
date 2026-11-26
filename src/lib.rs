@@ -60,11 +60,14 @@ pub use mel::{
 pub use encoder::Tower;
 pub use gpu::{
     api_rank, attn_sm_rows_per_wg, attn_sm_wgsl, classify_subgroup_mode, device_class_rank,
-    effective_max_binding_for, gemm_shared_bytes, linear_gemm_wgsl, linear_prefers_narrow,
-    list_devices, ln_wgsl, pick_linear_tile, select_linear_tiles, select_strided_gemm_config,
-    DeviceSelector, GemmEpilogue, GemmTile, GemmTiles, Gpu, Kernels, LinearGemmConfig,
-    SubgroupMode, GEMM_128X64_K32_BYTES, GEMM_64X64_K16_BYTES, GEMM_64X64_K32_BYTES,
-    LN_FAST_COLS,
+    effective_max_binding_for, flash_attn_grid, flash_attn_wgsl, gemm_shared_bytes,
+    linear_gemm_wgsl, linear_prefers_narrow, list_devices, ln_wgsl, pick_linear_tile,
+    select_flash_attn, select_linear_tiles, select_linear_tiles_for, select_strided_gemm_config,
+    AttnShape, DeviceSelector, FlashAttnCfg, FlashAttnOverride, FlashAttnPlan, GemmEpilogue,
+    GemmTile, GemmTiles, Gpu, Kernels, LinearGemmConfig, SubgroupMode, FLASH_32X16_BYTES,
+    FLASH_64X16_BYTES, FLASH_64X32_BYTES, FLASH_HEAD_DIM, GEMM_128X64_K32_BYTES,
+    GEMM_128X64_K32_F16_BYTES, GEMM_64X64_K16_BYTES, GEMM_64X64_K16_F16_BYTES,
+    GEMM_64X64_K32_BYTES, GEMM_64X64_K32_F16_BYTES, LN_FAST_COLS,
 };
 pub use gpu::GpuEngine;
 pub use gpu::{

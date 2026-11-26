@@ -360,16 +360,36 @@ fn main() -> anyhow::Result<()> {
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_else(|| vec![380, 505, 684]);
         println!("gemm tiles {:?} | ln/attn_sm {:?}", gpu.linear_tiles(), gpu.subgroup_mode());
+        let flash = gpu.uses_flash_attn();
+        println!("attention path: {}", gpu.attn_desc());
         for seq in attn_seqs {
             println!("\nattention, seq {seq}, {iters} layers each");
-            for (name, bit) in [
-                ("qk gemm", S_QK),
-                ("softmax", S_SM),
-                ("pv gemm", S_PV),
-            ] {
-                let _ = gpu.bench_stages(seq, seq, bit, 2);
-                let t = gpu.bench_stages(seq, seq, bit, iters);
-                println!("  {name:<10} {t:>8.1} ms  ({:>6.1} us/tower, {:>5.1} us/layer)", t / iters as f64 * 1e3, t / iters as f64 / 31.0 * 1e3);
+            if flash {
+                // FlashAttention-2 is one dispatch per layer, so it is timed on its own
+                // rather than as the qk+softmax+pv chain: `S_ATTN` is exactly that one
+                // dispatch, 31 times per tower.
+                let _ = gpu.bench_stages(seq, seq, S_ATTN, 2);
+                let t = gpu.bench_stages(seq, seq, S_ATTN, iters);
+                let fl = 2.0 * 2.0 * seq as f64 * seq as f64 * 8.0 * 64.0 * 31.0 * iters as f64;
+                println!(
+                    "  {:<10} {t:>8.1} ms  ({:>6.1} us/tower, {:>5.1} us/layer)  \
+                     {:.1} GFLOP -> {:.3} TFLOP/s",
+                    "flash_attn",
+                    t / iters as f64 * 1e3,
+                    t / iters as f64 / 31.0 * 1e3,
+                    fl / 1e9,
+                    fl / (t * 1e9)
+                );
+            } else {
+                for (name, bit) in [("qk gemm", S_QK), ("softmax", S_SM), ("pv gemm", S_PV)] {
+                    let _ = gpu.bench_stages(seq, seq, bit, 2);
+                    let t = gpu.bench_stages(seq, seq, bit, iters);
+                    println!(
+                        "  {name:<10} {t:>8.1} ms  ({:>6.1} us/tower, {:>5.1} us/layer)",
+                        t / iters as f64 * 1e3,
+                        t / iters as f64 / 31.0 * 1e3
+                    );
+                }
             }
             let _ = gpu.bench_stages(seq, seq, S_ALL, 2);
             let full = gpu.bench_stages(seq, seq, S_ALL, iters);
@@ -382,7 +402,7 @@ fn main() -> anyhow::Result<()> {
             let fl = 2.0 * 2.0 * seq as f64 * seq as f64 * 8.0 * 64.0 * 31.0 * iters as f64;
             println!(
                 "  {:<10} {attn:>8.1} ms  ({:.1} us/tower)  {:.1} GFLOP -> {:.3} TFLOP/s",
-                "attention",
+                if flash { "attn (in tower)" } else { "attention" },
                 attn / iters as f64 * 1e3,
                 fl / 1e9,
                 fl / (attn * 1e9)

@@ -13,6 +13,8 @@
 //!   layout with explicit row/column strides. They are untouched by the linear
 //!   rewrite; Stage 3 replaces them with FlashAttention-2.
 
+use super::device::Gpu;
+
 /// fp32 port of the qwen3-asr prefill GEMM: 128×128 tile, 8×8 registers,
 /// BK=16, shared tile stored as k-major `vec4` chunks (four rows at one k).
 /// `C[m,n] = A[m,k] @ W[n,k]^T (+ bias)`.
@@ -760,8 +762,16 @@ impl GemmTile {
     /// Workgroup storage: `sa` is `BM * (BK/4 + 1)` `vec4`s (the `+ 1` is the pad
     /// that keeps the staging stores conflict-free), `sb` is `BK * (BN/4)`.
     pub fn shared_bytes(self) -> u32 {
+        self.shared_bytes_for(false)
+    }
+
+    /// The same footprint for the `SHADER_F16` variant: a `vec4<f16>` is 8 bytes, so
+    /// staging both tiles in half precision halves the shared storage — 13,312 /
+    /// 8,704 / 4,608 B instead of 26,624 / 17,408 / 9,216 B.
+    pub fn shared_bytes_for(self, use_f16: bool) -> u32 {
+        let esz = if use_f16 { 8 } else { 16 };
         let nq = self.bk() / 4;
-        self.bm() * (nq + 1) * 16 + self.bk() * (self.bn() / 4) * 16
+        self.bm() * (nq + 1) * esz + self.bk() * (self.bn() / 4) * esz
     }
 
     pub fn label(self) -> &'static str {
@@ -788,6 +798,11 @@ impl GemmTile {
 pub const GEMM_128X64_K32_BYTES: u32 = 26_624;
 pub const GEMM_64X64_K32_BYTES: u32 = 17_408;
 pub const GEMM_64X64_K16_BYTES: u32 = 9_216;
+/// The same three tiers staged as `vec4<f16>`: half the shared storage, which is
+/// what lets the wide tile fit a 16 KiB adapter (`NEMOTRON_F16_KERNEL=on`).
+pub const GEMM_128X64_K32_F16_BYTES: u32 = 13_312;
+pub const GEMM_64X64_K32_F16_BYTES: u32 = 8_704;
+pub const GEMM_64X64_K16_F16_BYTES: u32 = 4_608;
 
 /// The epilogue is a compile-time specialisation, not a runtime parameter.
 ///
@@ -890,7 +905,21 @@ fn erf_as(z: f32) -> f32 {\n\
 /// and widen, plus the `enable f16;` prelude that
 /// [`Gpu::assemble_wgsl`](super::device::Gpu::assemble_wgsl) assembles. That is
 /// also why `use_f16` is a parameter of the *loads* and not of the contract.
-pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
+///
+/// # `use_f16`
+///
+/// `true` emits the `SHADER_F16` variant: the staging reads stay `vec4<f32>` (`A`
+/// and `Wt` are f32 buffers, unchanged) but the shared tiles are `vec4<f16>`, and
+/// every shared read widens back to `vec4<f32>` *before* the `fma`, so the
+/// accumulation stays f32 and only the shared traffic is halved. That is the whole
+/// point: the shared tile is the bandwidth bottleneck at 0.375 words per FMA, and
+/// on a modern GPU a `vec4<f16>` load is the same instruction as a `vec4<f32>` one
+/// but frees half the shared storage for occupancy. The output is still written as
+/// f32, so nothing downstream changes.
+///
+/// `false` emits exactly the shader Stage 2 validated (byte-identical), which is
+/// what `NEMOTRON_F16_KERNEL=auto|off` — the default — runs everywhere.
+pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue, use_f16: bool) -> String {
     let (bm, bn, bk) = (tile.bm() as usize, tile.bn() as usize, tile.bk() as usize);
     let nq = bk / 4; // `vec4` k-slots per k-tile
     let ast = nq + 1; // padded plane stride of `sa`, in `vec4`s
@@ -904,6 +933,31 @@ pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
     assert_eq!(ra * kg, bm, "A staging lane map does not tile the tile");
     assert_eq!(rb * 256, bk * nb, "B staging lane map does not tile the tile");
     assert_eq!(bn, 64);
+
+    // Shared-tile element type. `vec4<f16>` halves the shared footprint; the stores
+    // into it and the widening reads out of it are the only other differences.
+    let tile_ty = if use_f16 { "vec4<f16>" } else { "vec4<f32>" };
+    let widen = |expr: &str| -> String {
+        if use_f16 {
+            format!("vec4<f32>({expr})")
+        } else {
+            expr.to_string()
+        }
+    };
+    let store_a = |r: usize| -> String {
+        if use_f16 {
+            format!("        sa[ml{r} * AST + akq] = vec4<f16>(va{r});\n")
+        } else {
+            format!("        sa[ml{r} * AST + akq] = va{r};\n")
+        }
+    };
+    let store_b = |r: usize| -> String {
+        if use_f16 {
+            format!("        sb[bl{r} * NB + bn4] = vec4<f16>(vb{r});\n")
+        } else {
+            format!("        sb[bl{r} * NB + bn4] = vb{r};\n")
+        }
+    };
 
     let mut s = String::new();
     s.push_str("struct G { m: u32, n: u32, k: u32, has_bias: u32 }\n");
@@ -919,8 +973,8 @@ pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
         "const BM: u32 = {bm}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;\n\
          const NQ: u32 = {nq}u;\nconst NB: u32 = {nb}u;\nconst AST: u32 = {ast}u;\n\
          const RT: u32 = {rt}u;\n\
-         var<workgroup> sa: array<vec4<f32>, {sa_n}>;\n\
-         var<workgroup> sb: array<vec4<f32>, {sb_n}>;\n"
+         var<workgroup> sa: array<{tile_ty}, {sa_n}>;\n\
+         var<workgroup> sb: array<{tile_ty}, {sb_n}>;\n"
     ));
     s.push_str("@compute @workgroup_size(16, 16)\n");
     s.push_str("fn gemm(@builtin(workgroup_id) wgid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {\n");
@@ -951,7 +1005,7 @@ pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
         s.push_str(&format!(
             "        if (m0 + ml{r} < g.m && k0 + akq * 4u < g.k) {{ va{r} = A[(m0 + ml{r}) * w4 + kq4 + akq]; }}\n"
         ));
-        s.push_str(&format!("        sa[ml{r} * AST + akq] = va{r};\n"));
+        s.push_str(&store_a(r));
     }
     for r in 0..rb {
         let kl = if r == 0 { "bkl".to_string() } else { format!("bkl + {}u", r * 16) };
@@ -960,15 +1014,21 @@ pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
         s.push_str(&format!(
             "        if (n0 + bn4 * 4u < g.n && k0 + bl{r} < g.k) {{ vb{r} = Wt[(k0 + bl{r}) * np4 + n04 + bn4]; }}\n"
         ));
-        s.push_str(&format!("        sb[bl{r} * NB + bn4] = vb{r};\n"));
+        s.push_str(&store_b(r));
     }
     s.push_str("        workgroupBarrier();\n");
     for q in 0..nq {
         for e in 0..4 {
-            s.push_str(&format!("        let b{q}_{e} = sb[({q} * 4u + {e}u) * NB + tx];\n"));
+            s.push_str(&format!(
+                "        let b{q}_{e} = {};\n",
+                widen(&format!("sb[({q} * 4u + {e}u) * NB + tx]"))
+            ));
         }
         for i in 0..rt {
-            s.push_str(&format!("        let a{q}_{i} = sa[(ty * RT + {i}u) * AST + {q}u];\n"));
+            s.push_str(&format!(
+                "        let a{q}_{i} = {};\n",
+                widen(&format!("sa[(ty * RT + {i}u) * AST + {q}u]"))
+            ));
         }
         for i in 0..rt {
             for e in 0..4 {
@@ -1010,7 +1070,14 @@ pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
         s.push_str("    }\n");
     }
     s.push_str("}\n");
-    s
+    if use_f16 {
+        // `enable f16;` has to precede every declaration, which is exactly what
+        // `assemble_wgsl` does (and it keeps the "never emit `enable subgroups;`"
+        // invariant for this family too).
+        Gpu::assemble_wgsl("enable f16;\n", &s)
+    } else {
+        s
+    }
 }
 
 /// Tiles to compile for this adapter, plus the note to print when an explicit
@@ -1023,8 +1090,21 @@ pub fn linear_gemm_wgsl(tile: GemmTile, ep: GemmEpilogue) -> String {
 /// (`GEMM_BENCH` with `NEMOTRON_GEMM_TILE=64x64k16`) and the unit tests can reach
 /// it; the auto rule never picks it once a bigger tile exists.
 pub fn select_linear_tiles(max_wg: u32, forced: Option<GemmTile>) -> (Vec<GemmTile>, Option<String>) {
+    select_linear_tiles_for(max_wg, forced, false)
+}
+
+/// [`select_linear_tiles`] for the `SHADER_F16` staging variant, whose tiles need
+/// half the workgroup storage. The ladder is the same; only the byte boundaries
+/// move, which is what lets a 16 KiB adapter run the wide tile under
+/// `NEMOTRON_F16_KERNEL=on`.
+pub fn select_linear_tiles_for(
+    max_wg: u32,
+    forced: Option<GemmTile>,
+    use_f16: bool,
+) -> (Vec<GemmTile>, Option<String>) {
+    let fits = |t: GemmTile| t.shared_bytes_for(use_f16) <= max_wg;
     if let Some(t) = forced {
-        if t.shared_bytes() <= max_wg {
+        if fits(t) {
             return (vec![t], None);
         }
         // Fall back to the largest tier that fits instead of failing pipeline
@@ -1033,21 +1113,23 @@ pub fn select_linear_tiles(max_wg: u32, forced: Option<GemmTile>) -> (Vec<GemmTi
         let fallback = GemmTile::ALL
             .iter()
             .copied()
-            .find(|c| c.shared_bytes() <= max_wg)
+            .find(|c| fits(*c))
             .unwrap_or(GemmTile::Tile64x64K16);
         let note = format!(
             "NEMOTRON_GEMM_TILE={} needs {} B of workgroup storage, adapter reports {} B; \
              falling back to {}",
             t.label(),
-            t.shared_bytes(),
+            t.shared_bytes_for(use_f16),
             max_wg,
             fallback.label()
         );
         return (vec![fallback], Some(note));
     }
-    if max_wg >= GEMM_128X64_K32_BYTES {
+    let k128 = if use_f16 { GEMM_128X64_K32_F16_BYTES } else { GEMM_128X64_K32_BYTES };
+    let k64 = if use_f16 { GEMM_64X64_K32_F16_BYTES } else { GEMM_64X64_K32_BYTES };
+    if max_wg >= k128 {
         (GemmTile::ALL.to_vec(), None)
-    } else if max_wg >= GEMM_64X64_K32_BYTES {
+    } else if max_wg >= k64 {
         (vec![GemmTile::Tile64x64K32, GemmTile::Tile64x64K16], None)
     } else {
         (vec![GemmTile::Tile64x64K16], None)
@@ -1277,7 +1359,7 @@ mod linear_family_tests {
     fn generated_wgsl_carries_the_layout() {
         for t in GemmTile::ALL {
             for ep in GemmEpilogue::ALL {
-                let w = linear_gemm_wgsl(t, ep);
+                let w = linear_gemm_wgsl(t, ep, false);
                 assert!(w.contains("@workgroup_size(16, 16)"), "{}", t.label());
                 assert!(w.contains("var<storage, read> A: array<vec4<f32>>"), "{}", t.label());
                 assert!(w.contains("var<storage, read> Wt: array<vec4<f32>>"), "{}", t.label());
@@ -1325,5 +1407,101 @@ mod linear_family_tests {
                 assert!(c.shared_bytes() <= limit as usize);
             }
         }
+    }
+
+    /// Every `(tile, epilogue)` of both widths must be valid WGSL under the
+    /// capabilities a `SHADER_F16` + `SUBGROUP` device validates with. This is the
+    /// static half of the f16 work: a `vec4<f16>` staging tile that does not widen
+    /// before the `fma`, or an `enable f16;` in the wrong place, fails here without
+    /// needing a GPU that can run it.
+    #[test]
+    fn every_linear_shader_is_valid_wgsl_in_both_widths() {
+        fn validate(src: &str) -> Result<(), String> {
+            let module =
+                wgpu::naga::front::wgsl::parse_str(src).map_err(|e| format!("parse: {e}"))?;
+            let mut v = wgpu::naga::valid::Validator::new(
+                wgpu::naga::valid::ValidationFlags::all(),
+                wgpu::naga::valid::Capabilities::SHADER_FLOAT16
+                    | wgpu::naga::valid::Capabilities::SUBGROUP,
+            );
+            v.validate(&module).map_err(|e| format!("validate: {e:?}"))?;
+            Ok(())
+        }
+        let mut n_f16 = 0;
+        let mut n_f32 = 0;
+        for t in GemmTile::ALL {
+            for ep in GemmEpilogue::ALL {
+                // ---- f32: the Stage 2 shader, unchanged
+                let w = linear_gemm_wgsl(t, ep, false);
+                assert!(!w.contains("enable f16;"), "{} {}", t.label(), ep.label());
+                assert!(!w.contains("f16"), "{} {}", t.label(), ep.label());
+                assert!(!w.contains("enable subgroups"), "{} {}", t.label(), ep.label());
+                assert!(
+                    w.contains(&format!("var<workgroup> sa: array<vec4<f32>, {}>;", t.bm() * (t.bk() / 4 + 1))),
+                    "{} {}",
+                    t.label(),
+                    ep.label()
+                );
+                validate(&w).unwrap_or_else(|e| panic!("{} {} f32: {e}", t.label(), ep.label()));
+                n_f32 += 1;
+
+                // ---- f16: half the shared storage, widen before the fma
+                let w = linear_gemm_wgsl(t, ep, true);
+                let what = format!("{} {} f16", t.label(), ep.label());
+                assert!(w.starts_with("enable f16;\n"), "{what} must lead with the directive");
+                assert!(!w.contains("enable subgroups"), "{what}");
+                assert!(w.contains(&format!(
+                    "var<workgroup> sa: array<vec4<f16>, {}>;",
+                    t.bm() * (t.bk() / 4 + 1)
+                )), "{what}: sa is an f16 tile");
+                assert!(w.contains(&format!(
+                    "var<workgroup> sb: array<vec4<f16>, {}>;",
+                    t.bk() * (t.bn() / 4)
+                )), "{what}: sb is an f16 tile");
+                // The staging loads stay f32 and narrow on the store...
+                assert!(w.contains("= vec4<f16>(va0);"), "{what}");
+                assert!(w.contains("= vec4<f16>(vb0);"), "{what}");
+                // ... and every shared read widens before the FMA.
+                assert!(w.contains("vec4<f32>(sa["), "{what}");
+                assert!(w.contains("vec4<f32>(sb["), "{what}");
+                assert!(w.contains("acc0 = fma(vec4<f32>(a0_0[0]), b0_0, acc0);"), "{what}");
+                validate(&w).unwrap_or_else(|e| panic!("{what}: {e}"));
+                n_f16 += 1;
+            }
+        }
+        assert_eq!((n_f16, n_f32), (12, 12));
+    }
+
+    /// `vec4<f16>` is 8 bytes, so the f16 tier footprint is exactly half and the
+    /// ladder moves accordingly: a 16 KiB adapter that only holds `64x64k16` in f32
+    /// holds all three tiers in f16.
+    #[test]
+    fn f16_tiers_halve_the_footprint() {
+        use super::{
+            select_linear_tiles_for, GEMM_128X64_K32_F16_BYTES, GEMM_64X64_K16_F16_BYTES,
+            GEMM_64X64_K32_F16_BYTES,
+        };
+        assert_eq!(GemmTile::Tile128x64K32.shared_bytes_for(true), 13_312);
+        assert_eq!(GemmTile::Tile128x64K32.shared_bytes_for(true), GEMM_128X64_K32_F16_BYTES);
+        assert_eq!(GemmTile::Tile64x64K32.shared_bytes_for(true), 8_704);
+        assert_eq!(GemmTile::Tile64x64K32.shared_bytes_for(true), GEMM_64X64_K32_F16_BYTES);
+        assert_eq!(GemmTile::Tile64x64K16.shared_bytes_for(true), 4_608);
+        assert_eq!(GemmTile::Tile64x64K16.shared_bytes_for(true), GEMM_64X64_K16_F16_BYTES);
+        for t in GemmTile::ALL {
+            assert_eq!(t.shared_bytes_for(true) * 2, t.shared_bytes_for(false), "{}", t.label());
+            assert_eq!(t.shared_bytes_for(false), t.shared_bytes(), "{}", t.label());
+        }
+        // 16 KiB adapter: one tier in f32, all three in f16.
+        assert_eq!(select_linear_tiles_for(16_384, None, false).0, vec![GemmTile::Tile64x64K16]);
+        assert_eq!(select_linear_tiles_for(16_384, None, true).0, GemmTile::ALL.to_vec());
+        // A forced tier that only fits in f16 is honoured there and degrades in f32.
+        assert_eq!(
+            select_linear_tiles_for(16_384, Some(GemmTile::Tile128x64K32), true).0,
+            vec![GemmTile::Tile128x64K32]
+        );
+        assert_eq!(
+            select_linear_tiles_for(16_384, Some(GemmTile::Tile128x64K32), false).0,
+            vec![GemmTile::Tile64x64K16]
+        );
     }
 }

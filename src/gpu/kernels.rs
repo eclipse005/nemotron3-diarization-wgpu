@@ -10,11 +10,26 @@
 //! every dispatch grid divides by the tile it is about to run, because a grid that
 //! disagrees with the instantiation computes only part of every output tile and still
 //! returns plausible numbers. The strided attention pair keeps its own selection.
+//!
+//! Two families are conditional on the hardware, and both are decided once at
+//! startup so nothing is re-decided per window:
+//!
+//! * **attention** — [`super::flash_attn_wgsl::select_flash_attn`] picks the fused
+//!   FlashAttention-2 kernel or the 3-dispatch path. When FlashAttention runs, the
+//!   three fallback pipelines (`QK`, softmax, `PV`) are **not compiled** and are
+//!   created on demand by [`Kernels::ensure_fallback_attn`], which is what the
+//!   probes and the kernel tests call. Production never pays for them.
+//! * **linear GEMM width** — `NEMOTRON_F16_KERNEL=on` on an f16-capable adapter
+//!   compiles the `SHADER_F16` staging variant of the linear family, plus one f32
+//!   `Plain` pipeline held back for the classifier's `out_proj`.
 
 use super::device::{DeviceSelector, Gpu, SubgroupMode};
+use super::flash_attn_wgsl::{
+    flash_attn_wgsl, select_flash_attn, FlashAttnCfg, FlashAttnOverride, FlashAttnPlan,
+};
 use super::gemm_wgsl::{
-    gemm_tile_override, gemm_wgsl_cfg, linear_gemm_wgsl, pick_linear_tile, select_linear_tiles,
-    select_strided_gemm_config, GemmEpilogue, GemmTile, LinearGemmConfig,
+    gemm_tile_override, gemm_wgsl_cfg, linear_gemm_wgsl, pick_linear_tile,
+    select_linear_tiles_for, select_strided_gemm_config, GemmEpilogue, GemmTile, LinearGemmConfig,
 };
 use super::row_ops_wgsl::{attn_sm_rows_per_wg, attn_sm_wgsl, ln_wgsl};
 use crate::error::Result;
@@ -83,6 +98,26 @@ pub struct StridedGemm {
     pub gx: u32,
     pub gy: u32,
     pub gz: u32,
+}
+
+/// The attention geometry the FlashAttention / 3-dispatch decision needs.
+///
+/// `scores_bytes` is the `[heads, MAX_SEQ, MAX_SEQ]` f32 buffer the 3-dispatch path
+/// allocates (32 MiB at `heads = 8`), which is what decides whether that path can run
+/// at all on a small-binding adapter *and* what the fused kernel makes unnecessary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttnShape {
+    pub heads: u32,
+    pub head_dim: u32,
+    pub scores_bytes: u64,
+}
+
+impl AttnShape {
+    /// The scores buffer this model would need: `heads * MAX_SEQ * MAX_SEQ` floats.
+    pub fn for_model(heads: u32, head_dim: u32) -> Self {
+        let m = super::MAX_SEQ as u64;
+        Self { heads, head_dim, scores_bytes: heads as u64 * m * m * 4 }
+    }
 }
 
 /// The output tiles the compiled **attention** pipelines actually use.
@@ -164,10 +199,30 @@ fn linear_layout(gpu: &Gpu) -> wgpu::BindGroupLayout {
     })
 }
 
+/// The three 3-dispatch attention pipelines. Compiled only when the plan does not
+/// select FlashAttention-2, or on demand from [`Kernels::ensure_fallback_attn`].
+///
+/// Keeping them behind an `Option` is not tidiness: each is a full WGSL module with
+/// its own shared-tile staging, and compiling three pipelines that production never
+/// dispatches is startup time and pipeline-cache noise on every launch.
+pub struct FallbackAttnPipes {
+    /// PV: the strided kernel at `head_dim` columns.
+    pub gemm_n64: wgpu::ComputePipeline,
+    /// QK^T: the strided kernel at `seq` columns.
+    pub gemm_strided: wgpu::ComputePipeline,
+    pub attn_sm: wgpu::ComputePipeline,
+}
+
 pub struct Pipes {
     /// `[tile.index()][epilogue.index()]`, `None` for the tiers this adapter cannot
     /// hold. Every entry shares [`Pipes::linear_layout`].
     gemm: [[Option<wgpu::ComputePipeline>; 4]; 3],
+    /// The f32 `Plain` family, kept alive **only** when the main family is the f16
+    /// variant: the classifier's `out_proj` stays strictly f32.
+    gemm_f32_plain: [Option<wgpu::ComputePipeline>; 3],
+    /// `true` when the linear family was compiled with the `SHADER_F16` staging
+    /// variant (`NEMOTRON_F16_KERNEL=on` on an f16-capable adapter).
+    pub use_f16: bool,
     /// Tiers that were compiled, widest first. `pick_linear_tile` only ever chooses
     /// from this list.
     pub linear_tiles: Vec<GemmTile>,
@@ -175,13 +230,8 @@ pub struct Pipes {
     /// than read back off a pipeline, so `bind_linear` works on an adapter that
     /// compiled only some of the tiers.
     pub linear_layout: wgpu::BindGroupLayout,
-    /// PV: the strided kernel at `head_dim` columns.
-    pub gemm_n64: wgpu::ComputePipeline,
-    /// QK^T: the strided kernel at `seq` columns.
-    pub gemm_strided: wgpu::ComputePipeline,
     pub ln: wgpu::ComputePipeline,
     pub rope_qk: wgpu::ComputePipeline,
-    pub attn_sm: wgpu::ComputePipeline,
     pub transpose: wgpu::ComputePipeline,
     pub col3: wgpu::ComputePipeline,
     pub tiles: GemmTiles,
@@ -189,19 +239,23 @@ pub struct Pipes {
     pub subgroup_mode: SubgroupMode,
     /// Rows one `attn_sm` workgroup covers for that mode.
     pub attn_sm_rows: u32,
+    /// The 3-dispatch attention path, when it was compiled up front.
+    fallback: Option<FallbackAttnPipes>,
+    /// FlashAttention-2 (`cfg`, pipeline) when the plan selects it: **one** dispatch
+    /// per layer, reading the packed `qkv` buffer and writing `ctx` in place.
+    pub flash: Option<(FlashAttnCfg, wgpu::ComputePipeline)>,
+    /// The decision [`select_flash_attn`] made, for `describe()` and the probes.
+    pub plan: FlashAttnPlan,
 }
 
 impl Pipes {
-    fn new(gpu: &Gpu) -> Result<Self> {
+    fn new(gpu: &Gpu, plan: FlashAttnPlan) -> Result<Self> {
         let max_wg = gpu.limits.max_compute_workgroup_storage_size;
-        let want_dbuf = std::env::var_os("GEMM_DB").is_some();
-        let bk_strided = std::env::var("GEMM_BK_STRIDED")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16);
 
-        // ---- linear layers: the fused `vec4` family
-        let (linear_tiles, note) = select_linear_tiles(max_wg, gemm_tile_override());
+        // ---- linear layers: the fused `vec4` family, f32 or the f16 staging variant
+        let use_f16 = gpu.use_f16_kernel();
+        let (linear_tiles, note) =
+            select_linear_tiles_for(max_wg, gemm_tile_override(), use_f16);
         if let Some(note) = note {
             eprintln!("{note}");
         }
@@ -213,9 +267,10 @@ impl Pipes {
         });
         let mut gemm: [[Option<wgpu::ComputePipeline>; 4]; 3] =
             [[None, None, None, None], [None, None, None, None], [None, None, None, None]];
+        let mut gemm_f32_plain: [Option<wgpu::ComputePipeline>; 3] = [None, None, None];
         for tile in &linear_tiles {
             for ep in GemmEpilogue::ALL {
-                let src = linear_gemm_wgsl(*tile, ep);
+                let src = linear_gemm_wgsl(*tile, ep, use_f16);
                 let pipe = gpu.pipeline_layout_no_zero(
                     &format!("gemm_{}_{}", tile.label(), ep.label()),
                     &src,
@@ -224,40 +279,120 @@ impl Pipes {
                 )?;
                 gemm[tile.index()][ep.index()] = Some(pipe);
             }
+            if use_f16 && tile.shared_bytes_for(false) <= max_wg {
+                // `out_proj` is the one linear layer that stays f32: it produces the
+                // logits the frame decoding thresholds, so it does not take a
+                // precision reduction the rest of the tower can absorb. Only compile
+                // f32 tiles that actually fit `max_wg` (on a 16 KiB f16 adapter, f16
+                // unlocks 128x64/64x64 while f32 must stay on 64x64k16).
+                let src = linear_gemm_wgsl(*tile, GemmEpilogue::Plain, false);
+                gemm_f32_plain[tile.index()] = Some(gpu.pipeline_layout_no_zero(
+                    &format!("gemm_{}_plain_f32", tile.label()),
+                    &src,
+                    "gemm",
+                    &pl,
+                )?);
+            }
+        }
+        if use_f16 && gemm_f32_plain.iter().all(|p| p.is_none()) {
+            let fallback = GemmTile::Tile64x64K16;
+            let src = linear_gemm_wgsl(fallback, GemmEpilogue::Plain, false);
+            gemm_f32_plain[fallback.index()] = Some(gpu.pipeline_layout_no_zero(
+                &format!("gemm_{}_plain_f32", fallback.label()),
+                &src,
+                "gemm",
+                &pl,
+            )?);
         }
 
-        // ---- attention GEMMs (unchanged strided kernels; Stage 3 replaces them)
+        // The attention tiles are a pure function of the storage limit and the
+        // `GEMM_*` ablations, so they can be published even when the strided kernels
+        // themselves are never compiled. They have to be computed with the *same*
+        // flags `build_fallback` compiles with: `GEMM_DB` can shrink the chosen shape
+        // to fit two buffers, and a grid that divides by the wrong shape computes
+        // only part of every output tile.
+        let bk_strided = std::env::var("GEMM_BK_STRIDED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        let want_dbuf = std::env::var_os("GEMM_DB").is_some();
         let qk = select_strided_gemm_config(max_wg, 8, 8, bk_strided, want_dbuf);
         let pv = select_strided_gemm_config(max_wg, 8, 4, bk_strided, want_dbuf);
-        let qk_src = gemm_wgsl_cfg(&qk, true);
-        if std::env::var_os("DUMP_STRIDED").is_some() {
-            eprintln!("===== gemm_strided =====\n{qk_src}");
-        }
         let tiles = GemmTiles::from_configs(&qk, &pv);
 
         // ---- row kernels, generated for this adapter's subgroup width
         let mode = gpu.subgroup_mode();
         let ln = gpu.pipeline("ln", &ln_wgsl(mode), "ln")?;
-        let attn_sm = gpu.pipeline("attn_sm", &attn_sm_wgsl(mode), "softmax_rows")?;
+
+        // ---- attention: one fused dispatch, or the three fallback pipelines
+        let flash = if plan.use_flash {
+            let cfg = flash_cfg_from_env(&plan);
+            let src = flash_attn_wgsl(cfg);
+            Some((cfg, gpu.pipeline_no_zero("flash_attn", &src, "flash_attn")?))
+        } else {
+            None
+        };
+        let fallback = if plan.use_flash {
+            None
+        } else {
+            Some(Self::build_fallback(gpu, max_wg, mode, bk_strided)?)
+        };
 
         Ok(Self {
             // The GEMM staging lane maps are asserted to write every shared slot
             // before the first read, so the spec-mandated zero-fill of workgroup
             // memory is dead work for these pipelines only.
             gemm,
+            gemm_f32_plain,
+            use_f16,
             linear_tiles,
             linear_layout: layout,
-            gemm_n64: gpu.pipeline_no_zero("gemm_n64", &gemm_wgsl_cfg(&pv, true), "gemm")?,
-            gemm_strided: gpu.pipeline_no_zero("gemm_strided", &qk_src, "gemm")?,
             ln,
             rope_qk: gpu.pipeline("rope_qk", ROPE_QK_WGSL, "rope_qk")?,
-            attn_sm,
             transpose: gpu.pipeline("transpose_2d", TRANSPOSE_WGSL, "transpose_2d")?,
             col3: gpu.pipeline("col3", COL3_WGSL, "col3")?,
             tiles,
             subgroup_mode: mode,
             attn_sm_rows: attn_sm_rows_per_wg(mode),
+            fallback,
+            flash,
+            plan,
         })
+    }
+
+    /// Compile the three 3-dispatch attention pipelines. Cheap enough to do lazily
+    /// once, expensive enough not to do for a model that runs FlashAttention.
+    fn build_fallback(
+        gpu: &Gpu,
+        max_wg: u32,
+        mode: SubgroupMode,
+        bk_strided: usize,
+    ) -> Result<FallbackAttnPipes> {
+        let want_dbuf = std::env::var_os("GEMM_DB").is_some();
+        let qk = select_strided_gemm_config(max_wg, 8, 8, bk_strided, want_dbuf);
+        let pv = select_strided_gemm_config(max_wg, 8, 4, bk_strided, want_dbuf);
+        let qk_src = gemm_wgsl_cfg(&qk, true);
+        if std::env::var_os("DUMP_STRIDED").is_some() {
+            eprintln!("===== gemm_strided =====\n{qk_src}");
+        }
+        Ok(FallbackAttnPipes {
+            gemm_n64: gpu.pipeline_no_zero("gemm_n64", &gemm_wgsl_cfg(&pv, true), "gemm")?,
+            gemm_strided: gpu.pipeline_no_zero("gemm_strided", &qk_src, "gemm")?,
+            attn_sm: gpu.pipeline("attn_sm", &attn_sm_wgsl(mode), "softmax_rows")?,
+        })
+    }
+
+    /// The 3-dispatch pipelines, if they exist. Panics with a named message when a
+    /// caller skipped [`Kernels::ensure_fallback_attn`].
+    pub fn fallback_pipes(&self) -> &FallbackAttnPipes {
+        self.fallback.as_ref().unwrap_or_else(|| {
+            panic!("the 3-dispatch attention pipelines were not compiled; call ensure_fallback_attn first")
+        })
+    }
+
+    /// FlashAttention-2, when this plan runs it.
+    pub fn flash_attn(&self) -> Option<(FlashAttnCfg, &wgpu::ComputePipeline)> {
+        self.flash.as_ref().map(|(cfg, pipe)| (*cfg, pipe))
     }
 
     /// The pipeline for one `(tile, epilogue)` pair. Panics only on a programming
@@ -267,6 +402,64 @@ impl Pipes {
             .as_ref()
             .unwrap_or_else(|| panic!("no {} GEMM pipeline was compiled", tile.label()))
     }
+
+    /// The f32 `Plain` pipeline (and matching tile) for `out_proj`.
+    ///
+    /// Returns the tile that matches the compiled f32 pipeline so callers always
+    /// dispatch the right `(BN, BM)` grid — even on a 16 KiB `SHADER_F16` adapter
+    /// where the f16 family runs 128x64/64x64 but f32 must step down to `64x64k16`.
+    pub fn gemm_plain_f32_pipe(&self, tile: GemmTile) -> (GemmTile, &wgpu::ComputePipeline) {
+        if !self.use_f16 {
+            return (tile, self.gemm_pipe(tile, GemmEpilogue::Plain));
+        }
+        if let Some(p) = self.gemm_f32_plain[tile.index()].as_ref() {
+            return (tile, p);
+        }
+        for cand in GemmTile::ALL {
+            if let Some(p) = self.gemm_f32_plain[cand.index()].as_ref() {
+                return (cand, p);
+            }
+        }
+        panic!("no f32 GEMM pipeline was compiled for out_proj")
+    }
+}
+
+/// `NEMOTRON_FLASH_KV=single` swaps the 32 KiB separate `K`/`V` planes for one reused
+/// 24 KiB plane. Both are correct; the separate one is the measured default because
+/// it is the only one whose `K` read is conflict-free (see `flash_attn_wgsl`).
+fn flash_cfg_from_env(plan: &FlashAttnPlan) -> FlashAttnCfg {
+    let mut cfg = plan.cfg();
+    if cfg.use_subgroup {
+        match std::env::var("NEMOTRON_FLASH_KV").ok().as_deref() {
+            Some("single") | Some("1") | Some("true") => cfg.split_kv = false,
+            _ => {}
+        }
+    }
+    // `NEMOTRON_FLASH_TILE=64x32|32x16` forces the tier, the way `NEMOTRON_GEMM_TILE`
+    // forces a GEMM tier. The kernel is generated per (BQ, BK), so any tile is a valid
+    // request as long as it fits the adapter's workgroup storage.
+    if let Ok(v) = std::env::var("NEMOTRON_FLASH_TILE") {
+        let mut forced = None;
+        for (bq, bk) in [(64u32, 32u32), (64, 16), (32, 16), (32, 32)] {
+            let cand = FlashAttnCfg {
+                bq,
+                bk,
+                use_subgroup: cfg.use_subgroup,
+                split_kv: cfg.split_kv,
+            };
+            if cand.shared_bytes() > plan.max_wg_storage {
+                continue;
+            }
+            if v.trim() == format!("{bq}x{bk}") {
+                forced = Some(cand);
+            }
+        }
+        match forced {
+            Some(c) => cfg = c,
+            None => eprintln!("NEMOTRON_FLASH_TILE={v} is not 64x32|64x16|32x16|32x32; using the auto tier"),
+        }
+    }
+    cfg
 }
 
 /// Scratch + pipelines + a ring of uniform buffers so several dispatches can
@@ -282,9 +475,31 @@ pub struct Kernels {
 }
 
 impl Kernels {
+    /// Device + pipelines for a caller that has no model in hand: the 3-dispatch
+    /// attention path is compiled up front and no FlashAttention decision is made
+    /// (an unknown `head_dim` keeps the plan on the fallback). Kernel tests and the
+    /// probes use this; [`Self::new_with_device_attn`] is the production entry point.
     pub fn new_with_device(selector: &DeviceSelector) -> Result<Self> {
+        Self::new_with_device_attn(selector, AttnShape { heads: 0, head_dim: 0, scores_bytes: 0 })
+    }
+
+    /// Device + pipelines for a model with this attention geometry.
+    ///
+    /// [`select_flash_attn`] runs here, once: when it selects FlashAttention-2 the
+    /// three fallback pipelines are not compiled and a caller that wants them
+    /// (`ATTN_GEMM_CHECK`, `SM_CHECK`, `ATTN_BENCH` under `NEMOTRON_FLASH_ATTN=off`)
+    /// has to ask for them through [`Self::ensure_fallback_attn`].
+    pub fn new_with_device_attn(selector: &DeviceSelector, shape: AttnShape) -> Result<Self> {
         let gpu = Gpu::new_with_selector(selector)?;
-        let pipes = Pipes::new(&gpu)?;
+        let plan = select_flash_attn(
+            gpu.limits.max_compute_workgroup_storage_size,
+            gpu.has_subgroup_8(),
+            shape.head_dim,
+            shape.scores_bytes,
+            gpu.effective_max_binding(),
+            FlashAttnOverride::from_env(),
+        );
+        let pipes = Pipes::new(&gpu, plan)?;
         let dummy_bias = gpu.storage("dummy_bias", 2048 * 4);
         gpu.upload_f32(&dummy_bias, &[0.0f32; 2048]);
         Ok(Self {
@@ -296,6 +511,48 @@ impl Kernels {
             uni_used8: 0,
             dummy_bias,
         })
+    }
+
+    /// Compile the 3-dispatch attention pipelines if they are not already there.
+    ///
+    /// Idempotent, and free on an adapter that compiled them at startup. Production
+    /// inference under FlashAttention never calls it, which is the point: the three
+    /// stages and the 32 MiB `scores` buffer they need are not created.
+    pub fn ensure_fallback_attn(&mut self) -> Result<()> {
+        if self.pipes.fallback.is_some() {
+            return Ok(());
+        }
+        let fb = Pipes::build_fallback(
+            &self.gpu,
+            self.gpu.limits.max_compute_workgroup_storage_size,
+            self.gpu.subgroup_mode(),
+            std::env::var("GEMM_BK_STRIDED")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16),
+        )?;
+        self.pipes.fallback = Some(fb);
+        Ok(())
+    }
+
+    /// The FlashAttention-2 pipeline and its variant, when the plan runs it.
+    pub fn flash_attn(&self) -> Option<(FlashAttnCfg, &wgpu::ComputePipeline)> {
+        self.pipes.flash_attn()
+    }
+
+    /// Whether this adapter runs the fused attention kernel.
+    pub fn uses_flash_attn(&self) -> bool {
+        self.pipes.flash.is_some()
+    }
+
+    /// The attention decision, for `describe()` and the probes.
+    pub fn flash_plan(&self) -> &FlashAttnPlan {
+        &self.pipes.plan
+    }
+
+    /// Whether the linear GEMM family is the `SHADER_F16` staging variant.
+    pub fn use_f16_kernel(&self) -> bool {
+        self.pipes.use_f16
     }
 
     pub fn gpu(&self) -> &Gpu {
@@ -361,6 +618,27 @@ impl Kernels {
         pass.dispatch_workgroups(n.div_ceil(tile.bn()), m.div_ceil(tile.bm()), 1);
     }
 
+    /// `C = A @ W_T + bias` with the **f32** family, whatever the main family is.
+    ///
+    /// The classifier's `out_proj` runs here: it produces the logits the frame
+    /// decoding thresholds against, so it does not take the f16 precision reduction
+    /// the rest of the tower can absorb under `NEMOTRON_F16_KERNEL=on`. With f16 off
+    /// this is the same pipeline as [`Self::linear`] with `Plain`, so it costs
+    /// nothing.
+    pub fn linear_f32_plain(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bg: &wgpu::BindGroup,
+        m: u32,
+        n: u32,
+    ) {
+        let wanted = self.linear_tile(m, n);
+        let (tile, pipe) = self.pipes.gemm_plain_f32_pipe(wanted);
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(n.div_ceil(tile.bn()), m.div_ceil(tile.bm()), 1);
+    }
+
     /// The subgroup width class the `ln` / `attn_sm` pipelines were generated for.
     pub fn subgroup_mode(&self) -> SubgroupMode {
         self.pipes.subgroup_mode
@@ -381,7 +659,28 @@ impl Kernels {
     }
 
     pub fn describe(&self) -> String {
-        self.gpu.describe()
+        format!(
+            "{} | {} | linear gemm {}",
+            self.gpu.describe(),
+            self.attn_desc(),
+            if self.pipes.use_f16 { "f16 staging" } else { "f32" }
+        )
+    }
+
+    /// Which attention path this device runs, and whether the 32 MiB `scores` buffer
+    /// and the three fallback pipelines were skipped.
+    pub fn attn_desc(&self) -> String {
+        match &self.pipes.flash {
+            Some((cfg, _)) => format!(
+                "flash_attn BQ={} BK={} subgroup={} kv={} (1 dispatch/layer, 32 MiB \
+                 scores buffer skipped, 3 fallback pipelines not compiled)",
+                cfg.bq,
+                cfg.bk,
+                cfg.use_subgroup,
+                if cfg.single_kv() { "single" } else { "split" }
+            ),
+            None => self.pipes.plan.describe(),
+        }
     }
 
     pub fn storage(&self, label: &str, n_f32: usize) -> wgpu::Buffer {
@@ -599,10 +898,12 @@ impl Kernels {
         valid: u32,
         scale: f32,
     ) {
+        self.ensure_fallback_attn().expect("3-dispatch attention pipelines");
+        let pipe = self.pipes.fallback_pipes().attn_sm.clone();
         let uni = self.uniform(U4 { a: rows, b: cols, c: valid, d: scale.to_bits() });
-        let bg = self.bind2(&self.pipes.attn_sm, s, &uni);
+        let bg = self.bind2(&pipe, s, &uni);
         let per_wg = self.pipes.attn_sm_rows;
-        pass.set_pipeline(&self.pipes.attn_sm);
+        pass.set_pipeline(&pipe);
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(rows.div_ceil(per_wg), 1, 1);
     }

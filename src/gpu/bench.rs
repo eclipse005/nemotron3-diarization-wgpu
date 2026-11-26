@@ -15,9 +15,10 @@
 //!   the `gelu` and `add` op classes cost 0 ms because they no longer exist.
 
 use super::{
-    attn_gemms, GpuEngine, P, S_ADD, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_PV, S_QK, S_QKV, S_ROPE,
-    S_SM,
+    attn_gemms, GpuEngine, P, S_ADD, S_ATTN, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_PV, S_QK, S_QKV,
+    S_ROPE, S_SM,
 };
+use super::flash_attn_wgsl::flash_attn_grid;
 use super::gemm_wgsl::{GemmEpilogue, GemmTile};
 use super::kernels::Kernels;
 use crate::weights::Weights;
@@ -45,7 +46,9 @@ fn apply_epi(ep: GemmEpilogue, acc: f32, residual: f32) -> f32 {
     match ep {
         GemmEpilogue::Plain => acc,
         GemmEpilogue::Relu => acc.max(0.0),
-        GemmEpilogue::Gelu => 0.5 * acc * (1.0 + erf_as(acc * 0.7071067811865476)),
+        GemmEpilogue::Gelu => {
+            0.5 * acc * (1.0 + erf_as(acc * std::f32::consts::FRAC_1_SQRT_2))
+        }
         GemmEpilogue::ResidualAdd => residual + acc,
     }
 }
@@ -245,7 +248,8 @@ impl GpuEngine {
         let cbuf = self.k.storage("chk_qc", (heads * seq * seq) as usize);
         let (qk, _) = attn_gemms(seq, heads, hd, hidden, self.k.tiles());
         self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
-        let p = self.k.pipes().gemm_strided.clone();
+        self.ensure_fallback_attn().expect("3-dispatch attention");
+        let p = self.fallback_pipes().gemm_strided.clone();
         let bg = self.k.bind5(&p, &qkvbuf, &qkvbuf, &qkvbuf, &cbuf, &self.unis.attn_qk);
         let mut enc = self.k.encoder();
         {
@@ -315,7 +319,8 @@ impl GpuEngine {
         }
         let (_, pv) = attn_gemms(seq, heads, hd, hidden, self.k.tiles());
         self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
-        let p = self.k.pipes().gemm_n64.clone();
+        self.ensure_fallback_attn().expect("3-dispatch attention");
+        let p = self.fallback_pipes().gemm_n64.clone();
         let bg = self.k.bind5(&p, &sbuf, &vbuf, &vbuf, &cbuf, &self.unis.attn_pv);
         let mut enc = self.k.encoder();
         {
@@ -352,6 +357,12 @@ impl GpuEngine {
     pub fn probe_submit_cost(&mut self) -> Vec<(String, f64)> {
         let mut out = Vec::new();
         let n = 8usize;
+        // The trivial dispatch this probe repeats uses the `attn_sm` pipeline, which
+        // only exists on the 3-dispatch path (and only on demand under
+        // FlashAttention).
+        self.ensure_fallback_attn().expect("3-dispatch attention");
+        let sm_p = self.fallback_pipes().attn_sm.clone();
+        let sm_bg = self.fallback_bg().sm.clone();
         let t = std::time::Instant::now();
         for _ in 0..n {
             let enc = self.k.encoder();
@@ -364,8 +375,8 @@ impl GpuEngine {
             let mut enc = self.k.encoder();
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.k.pipes().attn_sm);
-                pass.set_bind_group(0, &self.shared_bg.attn_sm, &[]);
+                pass.set_pipeline(&sm_p);
+                pass.set_bind_group(0, &sm_bg, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
             self.k.submit(enc);
@@ -382,8 +393,8 @@ impl GpuEngine {
                 let mut enc = self.k.encoder();
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&self.k.pipes().attn_sm);
-                    pass.set_bind_group(0, &self.shared_bg.attn_sm, &[]);
+                    pass.set_pipeline(&sm_p);
+                    pass.set_bind_group(0, &sm_bg, &[]);
                     for _ in 0..reps {
                         pass.dispatch_workgroups(1, 1, 1);
                     }
@@ -408,6 +419,7 @@ impl GpuEngine {
     /// reference on deterministic rows. `valid < cols` also checks that the masked
     /// tail is zeroed, and `valid == 0` that a fully masked row cannot produce NaN.
     pub fn check_attn_softmax(&mut self, rows: u32, cols: u32, valid: u32) -> f64 {
+        self.ensure_fallback_attn().expect("3-dispatch attention");
         let data: Vec<f32> = (0..(rows * cols) as usize)
             .map(|i| (((i as f32 * 0.021).sin()) * 3.0) as f32)
             .collect();
@@ -674,10 +686,6 @@ impl GpuEngine {
         self.k.gpu().upload_f32(&self.scratch.n, &a);
         self.k.write_uniform(&self.unis.qkv, seq, 3 * h as u32, h as u32, 0);
         self.k.write_uniform8(&self.unis.rope_qk, [seq, nh, hd, h as u32, 3 * h as u32, 0, 0, 0]);
-        let (qk, pv) = attn_gemms(seq, nh, hd, h as u32, self.k.tiles());
-        self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
-        self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
-        self.k.write_uniform(&self.unis.attn_sm, seq * nh, seq, seq, scale.to_bits());
         let diff = |got: &[f32], want: &[f32]| -> f64 {
             got.iter().zip(want).map(|(g, wv)| (*g - *wv).abs() as f64).fold(0.0, f64::max)
         };
@@ -733,18 +741,62 @@ impl GpuEngine {
             &roped,
         );
 
+        // The attention stage under whichever path this device runs: `ATTN_CHAIN_CHECK`
+        // has to cover the kernel production dispatches, not the one the probe prefers.
+        let d_attn;
+        if let Some((fcfg, pipe)) = self.k.flash_attn() {
+            self.k.write_uniform8(
+                &self.unis.flash,
+                [seq, seq, nh, h as u32, scale.to_bits(), 0, 0, 0],
+            );
+            let fg = flash_attn_grid(fcfg, seq, nh);
+            let mut enc = self.k.encoder();
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, self.shared_bg.flash.as_ref().expect("flash bind group"), &[]);
+                pass.dispatch_workgroups(fg.0, fg.1, fg.2);
+            }
+            self.k.submit(enc);
+            d_attn = diff(
+                &self.k.gpu().readback_f32(&self.scratch.ctx, sq * h).expect("flash stage"),
+                &want,
+            );
+            println!(
+                "      stage qkv {d_qkv:.3e} | rope {d_rope:.3e} | flash_attn ({}x{}, {}) {d_attn:.3e}",
+                fcfg.bq, fcfg.bk, "one dispatch"
+            );
+            return d_attn;
+        }
+        self.ensure_fallback_attn().expect("3-dispatch attention");
+        let (qk, pv) = attn_gemms(seq, nh, hd, h as u32, self.k.tiles());
+        self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
+        self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
+        self.k.write_uniform(&self.unis.attn_sm, seq * nh, seq, seq, scale.to_bits());
+        let (fb_pipes, fb_bg) = (
+            (
+                self.fallback_pipes().gemm_strided.clone(),
+                self.fallback_pipes().attn_sm.clone(),
+                self.fallback_pipes().gemm_n64.clone(),
+            ),
+            (
+                self.fallback_bg().qk.clone(),
+                self.fallback_bg().sm.clone(),
+                self.fallback_bg().pv.clone(),
+            ),
+        );
         let mut enc = self.k.encoder();
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.k.pipes().gemm_strided);
-            pass.set_bind_group(0, &self.shared_bg.attn_qk, &[]);
+            pass.set_pipeline(&fb_pipes.0);
+            pass.set_bind_group(0, &fb_bg.0, &[]);
             pass.dispatch_workgroups(qk.gx, qk.gy, qk.gz);
         }
         self.k.submit(enc);
         let gs = self
             .k
             .gpu()
-            .readback_f32(&self.scratch.scores, nh as usize * sq * sq)
+            .readback_f32(self.scores_buf(), nh as usize * sq * sq)
             .expect("scores stage");
         // reference must match whatever the GPU actually holds at this point
         let (qr, kr): (&Vec<f32>, &Vec<f32>) = (&q, &k);
@@ -765,15 +817,15 @@ impl GpuEngine {
         let mut enc = self.k.encoder();
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.k.pipes().attn_sm);
-            pass.set_bind_group(0, &self.shared_bg.attn_sm, &[]);
+            pass.set_pipeline(&fb_pipes.1);
+            pass.set_bind_group(0, &fb_bg.1, &[]);
             pass.dispatch_workgroups(self.k.attn_softmax_grid(seq * nh), 1, 1);
-            pass.set_pipeline(&self.k.pipes().gemm_n64);
-            pass.set_bind_group(0, &self.shared_bg.attn_pv, &[]);
+            pass.set_pipeline(&fb_pipes.2);
+            pass.set_bind_group(0, &fb_bg.2, &[]);
             pass.dispatch_workgroups(pv.gx, pv.gy, pv.gz);
         }
         self.k.submit(enc);
-        let d_attn = diff(
+        d_attn = diff(
             &self.k.gpu().readback_f32(&self.scratch.ctx, sq * h).expect("attn stage"),
             &want,
         );
@@ -880,12 +932,37 @@ impl GpuEngine {
         self.k.write_uniform(&self.unis.ln, h, 1e-5f32.to_bits(), 0, 0);
         self.k.write_uniform8(&self.unis.rope_qk, [seq, nh, hd, h, 3 * h, 0, 0, 0]);
         let rope_g = Kernels::rope_qk_grid(seq, nh, hd);
-        let sm_g = self.k.attn_softmax_grid(seq * nh);
-        let tiles = self.k.tiles();
-        let (qk, pv) = attn_gemms(seq, nh, hd, h, tiles);
-        self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
-        self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
-        self.k.write_uniform(&self.unis.attn_sm, seq * nh, seq, valid, (1.0 / (hd as f32).sqrt()).to_bits());
+        // Which attention path this device runs. Under FlashAttention-2 the whole
+        // attention step is one dispatch, so `S_QK` is the bit that switches it on and
+        // `S_ATTN` still means exactly "the attention work"; `S_SM`/`S_PV` dispatch
+        // nothing because those kernels do not exist. `ATTN_BENCH` prints accordingly.
+        let flash = self
+            .k
+            .flash_attn()
+            .map(|(fcfg, pipe)| (flash_attn_grid(fcfg, seq, nh), pipe.clone()));
+        let mut sm_g = 0u32;
+        let (mut qk, mut pv) = (None, None);
+        if flash.is_some() {
+            self.k.write_uniform8(
+                &self.unis.flash,
+                [seq, valid, nh, h, (1.0 / (hd as f32).sqrt()).to_bits(), 0, 0, 0],
+            );
+        } else {
+            self.ensure_fallback_attn().expect("3-dispatch attention");
+            sm_g = self.k.attn_softmax_grid(seq * nh);
+            let (a, b) = attn_gemms(seq, nh, hd, h, self.k.tiles());
+            self.k.write_uniform_g16(&self.unis.attn_qk, &a);
+            self.k.write_uniform_g16(&self.unis.attn_pv, &b);
+            self.k.write_uniform(
+                &self.unis.attn_sm,
+                seq * nh,
+                seq,
+                valid,
+                (1.0 / (hd as f32).sqrt()).to_bits(),
+            );
+            qk = Some(a);
+            pv = Some(b);
+        }
         // One submit per iteration, not `iters` towers in one command buffer: this
         // keeps each submit shaped like production (a tower is always submitted on
         // its own) and keeps the command buffer well under any driver limit.
@@ -910,20 +987,40 @@ impl GpuEngine {
                         pass.set_bind_group(0, &self.shared_bg.rope_qk, &[]);
                         pass.dispatch_workgroups(rope_g, 1, 1);
                     }
-                    if mask & S_QK != 0 {
-                        pass.set_pipeline(&self.k.pipes().gemm_strided);
-                        pass.set_bind_group(0, &self.shared_bg.attn_qk, &[]);
-                        pass.dispatch_workgroups(qk.gx, qk.gy, qk.gz);
-                    }
-                    if mask & S_SM != 0 {
-                        pass.set_pipeline(&self.k.pipes().attn_sm);
-                        pass.set_bind_group(0, &self.shared_bg.attn_sm, &[]);
-                        pass.dispatch_workgroups(sm_g, 1, 1);
-                    }
-                    if mask & S_PV != 0 {
-                        pass.set_pipeline(&self.k.pipes().gemm_n64);
-                        pass.set_bind_group(0, &self.shared_bg.attn_pv, &[]);
-                        pass.dispatch_workgroups(pv.gx, pv.gy, pv.gz);
+                    if let Some((fg, pipe)) = &flash {
+                        if mask & S_ATTN != 0 {
+                            pass.set_pipeline(pipe);
+                            pass.set_bind_group(
+                                0,
+                                self.shared_bg.flash.as_ref().expect("flash bind group"),
+                                &[],
+                            );
+                            pass.dispatch_workgroups(fg.0, fg.1, fg.2);
+                        }
+                    } else {
+                        let fb = self
+                            .shared_bg
+                            .fallback
+                            .as_ref()
+                            .expect("3-dispatch attention bind groups");
+                        let pipes = self.k.pipes().fallback_pipes();
+                        if mask & S_QK != 0 {
+                            let qk = qk.as_ref().expect("qk uniform");
+                            pass.set_pipeline(&pipes.gemm_strided);
+                            pass.set_bind_group(0, &fb.qk, &[]);
+                            pass.dispatch_workgroups(qk.gx, qk.gy, qk.gz);
+                        }
+                        if mask & S_SM != 0 {
+                            pass.set_pipeline(&pipes.attn_sm);
+                            pass.set_bind_group(0, &fb.sm, &[]);
+                            pass.dispatch_workgroups(sm_g, 1, 1);
+                        }
+                        if mask & S_PV != 0 {
+                            let pv = pv.as_ref().expect("pv uniform");
+                            pass.set_pipeline(&pipes.gemm_n64);
+                            pass.set_bind_group(0, &fb.pv, &[]);
+                            pass.dispatch_workgroups(pv.gx, pv.gy, pv.gz);
+                        }
                     }
                     if mask & S_O != 0 {
                         self.k.linear(&mut pass, &b.o, seq, h, GemmEpilogue::ResidualAdd);

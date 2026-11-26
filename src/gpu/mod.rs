@@ -32,6 +32,7 @@
 
 pub mod bench;
 mod device;
+mod flash_attn_wgsl;
 mod gemm_wgsl;
 mod kernels;
 mod row_ops_wgsl;
@@ -42,10 +43,15 @@ pub use device::{
 };
 pub use gemm_wgsl::{
     gemm_shared_bytes, linear_gemm_wgsl, linear_prefers_narrow, pick_linear_tile,
-    select_linear_tiles, select_strided_gemm_config, GemmEpilogue, GemmTile, LinearGemmConfig,
-    GEMM_128X64_K32_BYTES, GEMM_64X64_K16_BYTES, GEMM_64X64_K32_BYTES,
+    select_linear_tiles, select_linear_tiles_for, select_strided_gemm_config, GemmEpilogue,
+    GemmTile, LinearGemmConfig, GEMM_128X64_K32_BYTES, GEMM_128X64_K32_F16_BYTES,
+    GEMM_64X64_K16_BYTES, GEMM_64X64_K16_F16_BYTES, GEMM_64X64_K32_BYTES, GEMM_64X64_K32_F16_BYTES,
 };
-pub use kernels::{GemmTiles, Kernels, StridedGemm};
+pub use flash_attn_wgsl::{
+    flash_attn_grid, flash_attn_wgsl, select_flash_attn, FlashAttnCfg, FlashAttnOverride,
+    FlashAttnPlan, FLASH_32X16_BYTES, FLASH_64X16_BYTES, FLASH_64X32_BYTES, FLASH_HEAD_DIM,
+};
+pub use kernels::{AttnShape, FallbackAttnPipes, GemmTiles, Kernels, StridedGemm};
 pub use row_ops_wgsl::{attn_sm_rows_per_wg, attn_sm_wgsl, ln_wgsl, LN_FAST_COLS};
 
 use crate::config::{AudioConfig, HeadConfig, ModelConfig};
@@ -144,7 +150,11 @@ pub(crate) struct Scratch {
     /// `[frames, hh*3]` staging for the sub-pixel conv's im2col.
     pub(crate) conv_col: wgpu::Buffer,
     /// `[heads, seq, seq]` attention scores, reused in place as the probabilities.
-    pub(crate) scores: wgpu::Buffer,
+    ///
+    /// **`None` under FlashAttention-2**, which keeps the scores in registers and
+    /// never allocates the 32 MiB. Created on demand by
+    /// [`GpuEngine::ensure_fallback_attn`] when the 3-dispatch path is requested.
+    pub(crate) scores: Option<wgpu::Buffer>,
 }
 
 pub(crate) struct Unis {
@@ -160,6 +170,9 @@ pub(crate) struct Unis {
     pub(crate) attn_qk: wgpu::Buffer,
     pub(crate) attn_sm: wgpu::Buffer,
     pub(crate) attn_pv: wgpu::Buffer,
+    /// `seq, valid, heads, hidden, scale, _p0.._p2` for the single-dispatch
+    /// FlashAttention-2 kernel.
+    pub(crate) flash: wgpu::Buffer,
     pub(crate) proj: wgpu::Buffer,
     pub(crate) conv: wgpu::Buffer,
     pub(crate) conv_gemm: wgpu::Buffer,
@@ -184,14 +197,23 @@ pub(crate) struct LayerBg {
     pub(crate) fc2: wgpu::BindGroup,
 }
 
+/// The three bind groups of the 3-dispatch attention path. They alias `scores`, so
+/// they exist only when that buffer does.
+pub(crate) struct FallbackAttnBg {
+    pub(crate) qk: wgpu::BindGroup,
+    pub(crate) sm: wgpu::BindGroup,
+    pub(crate) pv: wgpu::BindGroup,
+}
+
 pub(crate) struct SharedBg {
     pub(crate) input_ln: wgpu::BindGroup,
     pub(crate) final_ln: wgpu::BindGroup,
     pub(crate) embed: wgpu::BindGroup,
     pub(crate) rope_qk: wgpu::BindGroup,
-    pub(crate) attn_qk: wgpu::BindGroup,
-    pub(crate) attn_sm: wgpu::BindGroup,
-    pub(crate) attn_pv: wgpu::BindGroup,
+    /// The 3-dispatch attention bind groups: `None` when FlashAttention-2 runs.
+    pub(crate) fallback: Option<FallbackAttnBg>,
+    /// `qkv -> ctx` for the fused kernel: `None` when the 3-dispatch path runs.
+    pub(crate) flash: Option<wgpu::BindGroup>,
     pub(crate) proj: wgpu::BindGroup,
     pub(crate) conv: wgpu::BindGroup,
     pub(crate) conv_gemm: wgpu::BindGroup,
@@ -315,8 +337,6 @@ impl GpuEngine {
     ) -> Result<Self> {
         let load_prof = std::env::var("LOAD_PROFILE").is_ok();
         let t_load = std::time::Instant::now();
-        let mut k = Kernels::new_with_device(selector)?;
-        let t_device = t_load.elapsed();
         let cfg = model.audio_config.clone();
         let head_cfg = model.head_config.clone();
         let h = cfg.hidden_size;
@@ -328,6 +348,13 @@ impl GpuEngine {
         let hd = h / cfg.num_attention_heads;
         let nh = cfg.num_attention_heads;
         let mels = cfg.num_mel_bins;
+        // The attention path is decided here, once, from the adapter's capabilities
+        // and the geometry — *not* from `has_f16()` or any other proxy.
+        let mut k = Kernels::new_with_device_attn(
+            selector,
+            AttnShape::for_model(nh as u32, hd as u32),
+        )?;
+        let t_device = t_load.elapsed();
 
         let limit = k.gpu().effective_max_binding();
         let check = |label: &str, bytes: u64| -> Result<()> {
@@ -492,7 +519,14 @@ impl GpuEngine {
             drop(tre);
         }
         let t_weights = t_load.elapsed();
-        let scratch_dims: [(&str, usize); 14] = [
+        // `scores` is the 3-dispatch path's `[heads, MAX_SEQ, MAX_SEQ]` matrix. Under
+        // FlashAttention-2 it is never allocated — that 32 MiB is one of the things
+        // the fused kernel removes — so it is only validated and created when the
+        // fallback path is the one that runs. When `NEMOTRON_FLASH_ATTN=off` forces
+        // the fallback on an adapter whose binding limit cannot hold it, the check
+        // below is what turns that into a named error instead of a validation
+        // failure deep inside a dispatch.
+        let mut scratch_dims: Vec<(&str, usize)> = vec![
             ("x", MAX_SEQ * h),
             ("res", MAX_SEQ * h),
             ("n", MAX_SEQ * h),
@@ -505,9 +539,12 @@ impl GpuEngine {
             ("cos", MAX_SEQ * hd),
             ("sin", MAX_SEQ * hd),
             ("stacked", MAX_SEQ * up * mels),
-            ("scores", nh * MAX_SEQ * MAX_SEQ),
             ("conv_col", MAX_SEQ * hh * 3),
         ];
+        let use_flash = k.uses_flash_attn();
+        if !use_flash {
+            scratch_dims.push(("scores", nh * MAX_SEQ * MAX_SEQ));
+        }
         for (label, n) in scratch_dims {
             check(label, (n * 4) as u64)?;
         }
@@ -524,7 +561,11 @@ impl GpuEngine {
             cos: k.storage("cos", MAX_SEQ * hd),
             sin: k.storage("sin", MAX_SEQ * hd),
             stacked: k.storage("stacked", MAX_SEQ * up * mels),
-            scores: k.storage("scores", nh * MAX_SEQ * MAX_SEQ),
+            scores: if use_flash {
+                None
+            } else {
+                Some(k.storage("scores", nh * MAX_SEQ * MAX_SEQ))
+            },
             conv_col: k.storage("conv_col", MAX_SEQ * hh * 3),
         };
 
@@ -560,6 +601,7 @@ impl GpuEngine {
             attn_qk: k.make_uniform64("u_attn_qk"),
             attn_sm: k.make_uniform("u_attn_sm"),
             attn_pv: k.make_uniform64("u_attn_pv"),
+            flash: k.make_uniform32("u_flash"),
             proj: k.make_uniform("u_proj"),
             conv: k.make_uniform("u_conv"),
             conv_gemm: k.make_uniform("u_conv_gemm"),
@@ -570,9 +612,6 @@ impl GpuEngine {
         let ln_p = k.pipes().ln.clone();
         let rope_p = k.pipes().rope_qk.clone();
         let col3_p = k.pipes().col3.clone();
-        let qk_p = k.pipes().gemm_strided.clone();
-        let pv_p = k.pipes().gemm_n64.clone();
-        let sm_p = k.pipes().attn_sm.clone();
         let layer_bg: Vec<LayerBg> = layers
             .iter()
             .map(|b| LayerBg {
@@ -587,14 +626,45 @@ impl GpuEngine {
                 fc2: k.bind_linear(&scratch.ff, &b.fc2.w, &b.fc2.b, &scratch.x, &unis.fc2),
             })
             .collect();
+        // Attention: the three bind groups of the 3-dispatch path, or the one fused
+        // `qkv -> ctx` bind group. Neither exists in the other mode.
+        let (fallback, flash_bg) = if use_flash {
+            let pipe = k
+                .flash_attn()
+                .map(|(_, p)| p.clone())
+                .expect("the plan selected FlashAttention, so the pipeline exists");
+            (None, Some(k.bind3(&pipe, &scratch.qkv, &scratch.ctx, &unis.flash)))
+        } else {
+            let scores = scratch.scores.as_ref().expect("scores is allocated when !use_flash");
+            let fb = k.pipes().fallback_pipes();
+            let bg = FallbackAttnBg {
+                qk: k.bind5(
+                    &fb.gemm_strided,
+                    &scratch.qkv,
+                    &scratch.qkv,
+                    &dummy,
+                    scores,
+                    &unis.attn_qk,
+                ),
+                sm: k.bind2(&fb.attn_sm, scores, &unis.attn_sm),
+                pv: k.bind5(
+                    &fb.gemm_n64,
+                    scores,
+                    &scratch.qkv,
+                    &dummy,
+                    &scratch.ctx,
+                    &unis.attn_pv,
+                ),
+            };
+            (Some(bg), None)
+        };
         let shared_bg = SharedBg {
             input_ln: k.bind5(&ln_p, &scratch.res, &input_ln.w, &input_ln.b, &scratch.x, &unis.ln),
             final_ln: k.bind5(&ln_p, &scratch.x, &final_ln.w, &final_ln.b, &scratch.n, &unis.ln),
             embed: k.bind_linear(&scratch.stacked, &embed.w, &embed.b, &scratch.x, &unis.embed),
             rope_qk: k.bind4(&rope_p, &scratch.qkv, &scratch.cos, &scratch.sin, &unis.rope_qk),
-            attn_qk: k.bind5(&qk_p, &scratch.qkv, &scratch.qkv, &dummy, &scratch.scores, &unis.attn_qk),
-            attn_sm: k.bind2(&sm_p, &scratch.scores, &unis.attn_sm),
-            attn_pv: k.bind5(&pv_p, &scratch.scores, &scratch.qkv, &dummy, &scratch.ctx, &unis.attn_pv),
+            fallback,
+            flash: flash_bg,
             proj: k.bind_linear(&scratch.n, &proj.w, &proj.b, &scratch.proj, &unis.proj),
             conv: k.bind3(&col3_p, &scratch.proj, &scratch.conv_col, &unis.conv),
             conv_gemm: k.bind_linear(
@@ -668,6 +738,103 @@ impl GpuEngine {
     /// Rows one `attn_sm` workgroup covers for that mode.
     pub fn attn_sm_rows(&self) -> u32 {
         attn_sm_rows_per_wg(self.k.subgroup_mode())
+    }
+
+    /// Whether this device runs the fused FlashAttention-2 kernel.
+    pub fn uses_flash_attn(&self) -> bool {
+        self.k.uses_flash_attn()
+    }
+
+    /// The FlashAttention variant and pipeline, when one is active.
+    pub fn flash_attn(&self) -> Option<(FlashAttnCfg, &wgpu::ComputePipeline)> {
+        self.k.flash_attn()
+    }
+
+    /// Which attention path runs and whether the 32 MiB `scores` buffer exists.
+    pub fn attn_desc(&self) -> String {
+        self.k.attn_desc()
+    }
+
+    /// Materialise the 3-dispatch attention path: its three pipelines (unless they
+    /// were compiled at startup) and the `[heads, MAX_SEQ, MAX_SEQ]` `scores` buffer
+    /// with its bind groups.
+    ///
+    /// Idempotent, and a no-op when `NEMOTRON_FLASH_ATTN` already selected the
+    /// fallback. Only the probes call this — `SM_CHECK`, `ATTN_GEMM_CHECK` and
+    /// `ATTN_BENCH` under `NEMOTRON_FLASH_ATTN=off` — which is exactly why production
+    /// inference under FlashAttention never allocates the 32 MiB or compiles the three
+    /// extra pipelines.
+    pub fn ensure_fallback_attn(&mut self) -> Result<()> {
+        if self.shared_bg.fallback.is_some() {
+            return Ok(());
+        }
+        let nh = self.cfg.num_attention_heads;
+        let n = nh * MAX_SEQ * MAX_SEQ;
+        let limit = self.k.gpu().effective_max_binding();
+        if (n * 4) as u64 > limit {
+            return Err(DiarizationError::Gpu(format!(
+                "the 3-dispatch attention path needs a {}-byte `scores` buffer, over the \
+                 adapter's effective max binding of {limit} bytes; run with FlashAttention \
+                 (NEMOTRON_FLASH_ATTN=auto|on)",
+                n * 4
+            )));
+        }
+        self.k.ensure_fallback_attn()?;
+        let scores = match &self.scratch.scores {
+            Some(b) => b.clone(),
+            None => {
+                let b = self.k.storage("scores", n);
+                self.scratch.scores = Some(b.clone());
+                b
+            }
+        };
+        let dummy = self.k.dummy_bias().clone();
+        let bg = {
+            let fb = self.k.pipes().fallback_pipes();
+            FallbackAttnBg {
+                qk: self.k.bind5(
+                    &fb.gemm_strided,
+                    &self.scratch.qkv,
+                    &self.scratch.qkv,
+                    &dummy,
+                    &scores,
+                    &self.unis.attn_qk,
+                ),
+                sm: self.k.bind2(&fb.attn_sm, &scores, &self.unis.attn_sm),
+                pv: self.k.bind5(
+                    &fb.gemm_n64,
+                    &scores,
+                    &self.scratch.qkv,
+                    &dummy,
+                    &self.scratch.ctx,
+                    &self.unis.attn_pv,
+                ),
+            }
+        };
+        self.shared_bg.fallback = Some(bg);
+        Ok(())
+    }
+
+    /// The 3-dispatch bind groups; panics if [`Self::ensure_fallback_attn`] was not
+    /// called. Every probe calls it first.
+    pub(crate) fn fallback_bg(&self) -> &FallbackAttnBg {
+        self.shared_bg
+            .fallback
+            .as_ref()
+            .expect("call ensure_fallback_attn before touching the 3-dispatch path")
+    }
+
+    /// The three 3-dispatch attention pipelines.
+    pub(crate) fn fallback_pipes(&self) -> &FallbackAttnPipes {
+        self.k.pipes().fallback_pipes()
+    }
+
+    /// The `[heads, MAX_SEQ, MAX_SEQ]` scores buffer.
+    pub(crate) fn scores_buf(&self) -> &wgpu::Buffer {
+        self.scratch
+            .scores
+            .as_ref()
+            .expect("call ensure_fallback_attn before touching the 3-dispatch path")
     }
 
     // ---- embedder ----------------------------------------------------------
@@ -881,17 +1048,38 @@ impl GpuEngine {
         // offset, `3*hidden` the packed row stride).
         self.k.write_uniform8(&self.unis.rope_qk, [seq_u, nh, hd, h_u, 3 * h_u, 0, 0, 0]);
         let rope_g = Kernels::rope_qk_grid(seq_u, nh, hd);
-        let sm_g = self.k.attn_softmax_grid(seq_u * nh);
-        let (qk, pv) = attn_gemms(seq_u, nh, hd, h_u, tiles);
-        self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
-        self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
-        self.k.write_uniform(
-            &self.unis.attn_sm,
-            seq_u * nh,
-            seq_u,
-            valid,
-            (1.0 / (hd as f32).sqrt()).to_bits(),
-        );
+        let scale = 1.0 / (hd as f32).sqrt();
+        // The two attention paths share every operand and every upstream stage; only
+        // the middle differs. FlashAttention reads the packed `qkv` in place and
+        // writes `ctx` in one dispatch; the fallback is QK -> softmax -> PV with the
+        // 32 MiB `scores` matrix in between.
+        let flash = self
+            .k
+            .flash_attn()
+            .map(|(fcfg, pipe)| (flash_attn_grid(fcfg, seq_u, nh), pipe.clone()));
+        let (qk, pv, sm_g) = match flash {
+            Some(_) => {
+                self.k.write_uniform8(
+                    &self.unis.flash,
+                    [seq_u, valid, nh, h_u, scale.to_bits(), 0, 0, 0],
+                );
+                (None, None, 0)
+            }
+            None => {
+                let sm_g = self.k.attn_softmax_grid(seq_u * nh);
+                let (qk, pv) = attn_gemms(seq_u, nh, hd, h_u, tiles);
+                self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
+                self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
+                self.k.write_uniform(
+                    &self.unis.attn_sm,
+                    seq_u * nh,
+                    seq_u,
+                    valid,
+                    scale.to_bits(),
+                );
+                (Some(qk), Some(pv), sm_g)
+            }
+        };
 
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -907,15 +1095,35 @@ impl GpuEngine {
                 pass.set_pipeline(&self.k.pipes().rope_qk);
                 pass.set_bind_group(0, &self.shared_bg.rope_qk, &[]);
                 pass.dispatch_workgroups(rope_g, 1, 1);
-                pass.set_pipeline(&self.k.pipes().gemm_strided);
-                pass.set_bind_group(0, &self.shared_bg.attn_qk, &[]);
-                pass.dispatch_workgroups(qk.gx, qk.gy, qk.gz);
-                pass.set_pipeline(&self.k.pipes().attn_sm);
-                pass.set_bind_group(0, &self.shared_bg.attn_sm, &[]);
-                pass.dispatch_workgroups(sm_g, 1, 1);
-                pass.set_pipeline(&self.k.pipes().gemm_n64);
-                pass.set_bind_group(0, &self.shared_bg.attn_pv, &[]);
-                pass.dispatch_workgroups(pv.gx, pv.gy, pv.gz);
+                match (&flash, &qk, &pv) {
+                    (Some((fg, pipe)), _, _) => {
+                        pass.set_pipeline(pipe);
+                        pass.set_bind_group(
+                            0,
+                            self.shared_bg.flash.as_ref().expect("flash bind group"),
+                            &[],
+                        );
+                        pass.dispatch_workgroups(fg.0, fg.1, fg.2);
+                    }
+                    (None, Some(qk), Some(pv)) => {
+                        let fb = self
+                            .shared_bg
+                            .fallback
+                            .as_ref()
+                            .expect("3-dispatch attention bind groups");
+                        let pipes = self.k.pipes().fallback_pipes();
+                        pass.set_pipeline(&pipes.gemm_strided);
+                        pass.set_bind_group(0, &fb.qk, &[]);
+                        pass.dispatch_workgroups(qk.gx, qk.gy, qk.gz);
+                        pass.set_pipeline(&pipes.attn_sm);
+                        pass.set_bind_group(0, &fb.sm, &[]);
+                        pass.dispatch_workgroups(sm_g, 1, 1);
+                        pass.set_pipeline(&pipes.gemm_n64);
+                        pass.set_bind_group(0, &fb.pv, &[]);
+                        pass.dispatch_workgroups(pv.gx, pv.gy, pv.gz);
+                    }
+                    _ => unreachable!("one attention path is always configured"),
+                }
                 // `o` and `fc2` fold the residual in-place: no `add` dispatch and no
                 // extra round trip through global memory.
                 self.k.linear(&mut pass, &b.o, seq_u, h_u, GemmEpilogue::ResidualAdd);
@@ -999,7 +1207,7 @@ impl GpuEngine {
                 GemmEpilogue::Relu,
             );
             self.k.linear(&mut pass, &self.shared_bg.dense, up_n, hh as u32, GemmEpilogue::Relu);
-            self.k.linear(&mut pass, &self.shared_bg.outp, up_n, ns as u32, GemmEpilogue::Plain);
+            self.k.linear_f32_plain(&mut pass, &self.shared_bg.outp, up_n, ns as u32);
         }
         Ok(())
     }
