@@ -58,6 +58,12 @@ pub use mel::{
     frame_count, log_mel, mel_filters, slaney_mel_filterbank, Padding, LOG_ZERO_GUARD_VALUE,
 };
 pub use encoder::Tower;
+pub use gpu::{
+    api_rank, classify_subgroup_mode, device_class_rank, effective_max_binding_for, gemm_bm,
+    gemm_shared_bytes, gemm_wave_bm, list_devices, select_linear_gemm_config,
+    select_strided_gemm_config, DeviceSelector, GemmTiles, Gpu, LinearGemmConfig, SubgroupMode,
+    COMPACT_WG_STORAGE, DEFAULT_WG_STORAGE, GEMM_BM, GEMM_BN,
+};
 pub use gpu::GpuEngine;
 pub use gpu::{
     S_ADD, S_ALL, S_ATTN, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_PV, S_QK, S_QKV,

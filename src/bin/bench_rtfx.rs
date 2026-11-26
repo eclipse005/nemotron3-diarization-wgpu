@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nemotron3_diarization_wgpu::{read_audio, Model, StreamingMode};
+use nemotron3_diarization_wgpu::{list_devices, read_audio, DeviceSelector, Model, StreamingMode};
 
 const MODES: [(&str, StreamingMode); 4] = [
     ("offline", StreamingMode::Offline),
@@ -43,6 +43,8 @@ fn main() -> anyhow::Result<()> {
     let mut filter = String::new();
     let mut reps = 3usize;
     let mut cpu = false;
+    let mut device: Option<String> = None;
+    let mut want_devices = false;
     let mut json: Option<PathBuf> = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -71,12 +73,23 @@ fn main() -> anyhow::Result<()> {
                 reps = args.get(i).ok_or_else(|| anyhow::anyhow!("--reps needs a value"))?.parse()?;
             }
             "--cpu" => cpu = true,
+            "--device" => {
+                i += 1;
+                device = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--device needs a value"))?
+                        .clone(),
+                );
+            }
+            "--list-devices" => want_devices = true,
             "--json" => {
                 i += 1;
                 json = Some(PathBuf::from(args.get(i).ok_or_else(|| anyhow::anyhow!("--json needs a value"))?));
             }
             "-h" | "--help" => {
-                println!("usage: bench_rtfx <dir-or-wav...> [--model DIR] [--modes offline,...|all] [--filter SUBSTR] [--reps N] [--cpu] [--json OUT]");
+                println!("usage: bench_rtfx <dir-or-wav...> [--model DIR] [--modes offline,...|all] [--filter SUBSTR] [--reps N] [--cpu | --device SPEC] [--json OUT]");
+                println!("       --device auto|cpu|gpu|vulkan[:N]|metal[:N]|dx12[:N]|gl[:N]|#N|NAME");
+                println!("       --list-devices  print the adapter list --device #N indexes into");
                 return Ok(());
             }
             other if other.starts_with("--") => anyhow::bail!("unknown flag {other}"),
@@ -84,9 +97,27 @@ fn main() -> anyhow::Result<()> {
         }
         i += 1;
     }
+    if want_devices {
+        for (i, d) in list_devices()?.iter().enumerate() {
+            println!(
+                "{i:<3} {:<32} {:<8} {:<14} {}",
+                d.name,
+                d.backend,
+                format!("{:?}", d.device_type),
+                d.driver
+            );
+        }
+        return Ok(());
+    }
     if inputs.is_empty() {
         anyhow::bail!("no input files or directories given (try --help)");
     }
+    // `--device` wins; `--cpu` keeps its historical meaning; the default is the GPU.
+    let selector = match (&device, cpu) {
+        (Some(spec), _) => DeviceSelector::parse(spec)?,
+        (None, true) => DeviceSelector::Cpu,
+        (None, false) => DeviceSelector::Gpu,
+    };
 
     // dirs expand to their top-level *.wav, then the substring filter applies
     let mut files: Vec<PathBuf> = Vec::new();
@@ -106,11 +137,8 @@ fn main() -> anyhow::Result<()> {
     anyhow::ensure!(!files.is_empty(), "no wav files matched the inputs/filter");
 
     // Model load happens once, outside every timed region.
-    let model = if cpu {
-        Model::load(&model_dir)?
-    } else {
-        Model::load_gpu(&model_dir)?
-    };
+    let model = Model::load_with_device(&model_dir, &selector)?;
+    let is_cpu = model.gpu_describe().is_none();
     if let Some(d) = model.gpu_describe() {
         eprintln!("gpu: {d}");
     }
@@ -118,7 +146,7 @@ fn main() -> anyhow::Result<()> {
         "{} file(s), modes [{}], {reps} reps, {}",
         files.len(),
         modes.join(","),
-        if cpu { "cpu" } else { "gpu" }
+        if is_cpu { "cpu" } else { "gpu" }
     );
 
     let mut results: Vec<Bench> = Vec::new();
@@ -182,7 +210,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(p) = json {
         let doc = serde_json::json!({
             "gpu": model.gpu_describe(),
-            "cpu": cpu,
+            "cpu": is_cpu,
             "reps": reps,
             "results": results.iter().map(|r| serde_json::json!({
                 "file": r.file, "mode": r.mode, "duration_s": r.duration_s,
@@ -205,17 +233,19 @@ fn run_once(model: &Model, path: &Path, mode: StreamingMode) -> anyhow::Result<(
     Ok(())
 }
 
-/// Same lookup order as `diarize`: a sibling reference checkout first, then the
-/// in-tree `models/`.
+/// Same lookup order as `diarize`: an in-tree `models/` first, then a sibling
+/// reference checkout, then a sibling `models/`.
 fn default_model_dir() -> PathBuf {
     const NAME: &str = "Nemotron-3-Diarization";
-    for cand in [
+    let candidates = [
+        PathBuf::from("models").join(NAME),
         PathBuf::from("../nemotron3-diarization/models").join(NAME),
         PathBuf::from("../models").join(NAME),
-    ] {
+    ];
+    for cand in &candidates {
         if cand.join("model.safetensors").exists() {
-            return cand;
+            return cand.clone();
         }
     }
-    PathBuf::from("../models").join(NAME)
+    candidates[0].clone()
 }

@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use nemotron3_diarization_wgpu::{read_f32, GpuEngine, Model, Weights};
+use nemotron3_diarization_wgpu::{read_f32, DeviceSelector, GpuEngine, Model, Weights};
 
 fn maxdiff(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
@@ -28,7 +28,13 @@ fn main() -> anyhow::Result<()> {
 
     let w = Weights::load(&ckpt)?;
     let cpu = Model::load(&ckpt)?;
-    let mut gpu = GpuEngine::load(&cpu.cfg, &w)?;
+    // `NEMOTRON_DEVICE` picks the adapter (e.g. `vulkan`, `vulkan:0`, `#1`, a name).
+    // The default is the best GPU; DX12 is avoided because it hangs on this machine.
+    let selector = match std::env::var("NEMOTRON_DEVICE") {
+        Ok(v) => DeviceSelector::parse(&v)?,
+        Err(_) => DeviceSelector::Gpu,
+    };
+    let mut gpu = GpuEngine::load_with_device(&cpu.cfg, &w, &selector)?;
     println!("gpu: {}", gpu.describe());
     if std::env::var("EMBED_CHECK").is_ok() {
         // offline embeds one window at a time instead of the whole recording (that
@@ -318,7 +324,8 @@ fn main() -> anyhow::Result<()> {
         nemotron3_diarization_wgpu::Padding::Centered,
     );
     mel.resize((valid_mel + 1) * fe.feature_size, 0.0);
-    let all_embeds = cpu.tower.embed(&mel, valid_mel + 1);
+    let cpu_tower = cpu.tower.as_ref().expect("gpu_check loads the CPU model");
+    let all_embeds = cpu_tower.embed(&mel, valid_mel + 1);
     let hidden = cpu.hidden_size();
     let win = w0.window_frames;
     let window = &all_embeds[..win * hidden];
@@ -340,7 +347,11 @@ fn main() -> anyhow::Result<()> {
     let t2 = Instant::now();
     let gpu_head = gpu.head_forward(&gpu_enc, win)?;
     let gpu_head_ms = t2.elapsed().as_secs_f64() * 1e3;
-    let cpu_head = cpu.head.forward(&w0.encoder_out, win);
+    let cpu_head = cpu
+        .head
+        .as_ref()
+        .expect("gpu_check loads the CPU model")
+        .forward(&w0.encoder_out, win);
     let d_head = maxdiff(&gpu_head, &cpu_head);
     println!(
         "head     GPU vs CPU  maxdiff {d_head:.3e}  ({gpu_head_ms:.1} ms)"

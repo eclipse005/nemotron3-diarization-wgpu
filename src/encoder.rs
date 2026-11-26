@@ -20,8 +20,6 @@ use crate::error::Result;
 use crate::tensor::{gelu, layer_norm, linear, softmax_last};
 use crate::weights::Weights;
 
-const LN_EPS: f32 = 1e-5;
-
 pub struct Tower {
     pub cfg: AudioConfig,
     embed_proj: Vec<f32>, // [hidden, sub * n_mels]
@@ -278,7 +276,7 @@ impl Tower {
 }
 
 /// `q' = q*cos + rotate_half(q)*sin`, per head, on the full head dim.
-fn apply_rope(x: &[f32], seq: usize, nh: usize, hd: usize, cos: &[f32], sin: &[f32]) -> Vec<f32> {
+fn apply_rope(x: &[f32], _seq: usize, nh: usize, hd: usize, cos: &[f32], sin: &[f32]) -> Vec<f32> {
     let mut y = x.to_vec();
     y.par_chunks_mut(hd).enumerate().for_each(|(row, head)| {
         let p = row / nh;
@@ -328,7 +326,3 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], seq: usize, nh: usize, hd: usize, 
     out
 }
 
-/// Load the tower straight from a checkpoint directory.
-pub fn load_tower(cfg: &AudioConfig, dir: &std::path::Path) -> Result<Tower> {
-    Tower::load(cfg, &crate::weights::Weights::load(dir)?)
-}

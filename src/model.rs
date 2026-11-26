@@ -31,8 +31,8 @@ use std::path::Path;
 
 use crate::config::{ModelConfig, ModeParams, ProcessorConfig, StreamingMode};
 use crate::encoder::Tower;
-use crate::error::Result;
-use crate::gpu::GpuEngine;
+use crate::error::{DiarizationError, Result};
+use crate::gpu::{DeviceSelector, GpuEngine};
 use crate::head::Head;
 use crate::mel::{frame_count, log_mel, mel_filters, Padding};
 use crate::schedule::{offline_spans, Inputs};
@@ -89,8 +89,11 @@ pub struct Chunk {
 pub struct Model {
     pub cfg: ModelConfig,
     pub proc: ProcessorConfig,
-    pub tower: Tower,
-    pub head: Head,
+    /// The CPU tower. `None` in GPU mode: building it decodes every weight into host
+    /// `Vec<f32>` the GPU path never reads (~379 MiB of RSS and ~0.3 s of load time).
+    pub tower: Option<Tower>,
+    /// The CPU head, `None` in GPU mode for the same reason.
+    pub head: Option<Head>,
     /// `silence_embeds` — a learned vector that fills the reserved slots of a
     /// compressed speaker cache. It is **not** added to the encoder output.
     pub silence: Vec<f32>,
@@ -113,17 +116,64 @@ impl Model {
             .tensor("silence_embeds", &[cfg.audio_config.hidden_size])?
             .to_vec();
         let filters = mel_filters(&proc.feature_extractor);
-        Ok(Self { cfg, proc, tower, head, silence, filters, accel: None })
+        Ok(Self { cfg, proc, tower: Some(tower), head: Some(head), silence, filters, accel: None })
     }
 
-    /// Load the CPU model and attach the wgpu encoder/head. The speaker cache
-    /// stays on CPU. Device selection is whatever wgpu can drive on this box.
+    /// Load the model and attach the wgpu encoder/head on the best GPU.
     pub fn load_gpu(dir: &Path) -> Result<Self> {
+        Self::load_with_device(dir, &DeviceSelector::Gpu)
+    }
+
+    /// Load the model with an explicit device selection.
+    ///
+    /// * [`DeviceSelector::Cpu`] is the pure CPU path: no adapter is opened.
+    /// * [`DeviceSelector::Auto`] falls back to the CPU path when no GPU adapter can
+    ///   be opened, which is the one place a device error is not fatal.
+    /// * everything else must find its adapter and fails loudly when it does not.
+    ///
+    /// The GPU path deliberately does **not** build [`Tower`] or [`Head`]: those
+    /// decode all 417 tensors into host `Vec<f32>`, which the GPU never reads. Only
+    /// `silence_embeds` and the mel filterbank stay on the host next to the speaker
+    /// cache.
+    pub fn load_with_device(dir: &Path, selector: &DeviceSelector) -> Result<Self> {
+        if matches!(selector, DeviceSelector::Cpu) {
+            return Self::load(dir);
+        }
         let (cfg, proc) = crate::config::load_configs(dir)?;
         let w = Weights::load(dir)?;
-        let mut m = Self::from_parts(cfg, proc, &w)?;
-        m.accel = Some(RefCell::new(GpuEngine::load(&m.cfg, &w)?));
-        Ok(m)
+        let silence = w
+            .tensor("silence_embeds", &[cfg.audio_config.hidden_size])?
+            .to_vec();
+        let filters = mel_filters(&proc.feature_extractor);
+        let accel = match GpuEngine::load_with_device(&cfg, &w, selector) {
+            Ok(g) => g,
+            Err(e) if matches!(selector, DeviceSelector::Auto) => {
+                eprintln!("gpu unavailable ({e}); falling back to the CPU path");
+                return Self::load(dir);
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            cfg,
+            proc,
+            tower: None,
+            head: None,
+            silence,
+            filters,
+            accel: Some(RefCell::new(accel)),
+        })
+    }
+
+    fn cpu_tower(&self) -> Result<&Tower> {
+        self.tower.as_ref().ok_or_else(|| {
+            DiarizationError::Gpu("this model was loaded for the GPU; no CPU tower".into())
+        })
+    }
+
+    fn cpu_head(&self) -> Result<&Head> {
+        self.head.as_ref().ok_or_else(|| {
+            DiarizationError::Gpu("this model was loaded for the GPU; no CPU head".into())
+        })
     }
 
     /// Whole-recording embedder, for callers that want every group at once. The GPU
@@ -135,7 +185,7 @@ impl Model {
             // GPU work in between also ramps the clocks, which is worth more than
             // the transfer costs (the first tower drops from 216 ms to 111 ms).
             Some(g) => g.borrow_mut().embed_mel(mel, num_frames),
-            None => Ok(self.tower.embed(mel, num_frames)),
+            None => Ok(self.cpu_tower()?.embed(mel, num_frames)),
         }
     }
 
@@ -161,7 +211,7 @@ impl Model {
             // GPU work in between also ramps the clocks, which is worth more than
             // the transfer costs (the first tower drops from 216 ms to 111 ms).
             Some(g) => g.borrow_mut().embed_mel_range(mel, num_frames, lo, hi),
-            None => Ok(self.tower.embed_range(mel, num_frames, lo, hi)),
+            None => Ok(self.cpu_tower()?.embed_range(mel, num_frames, lo, hi)),
         }
     }
 
@@ -170,11 +220,11 @@ impl Model {
     }
 
     pub fn num_speakers(&self) -> usize {
-        self.head.num_speakers()
+        self.cfg.head_config.num_speakers
     }
 
     pub fn hidden_size(&self) -> usize {
-        self.tower.hidden_size()
+        self.cfg.audio_config.hidden_size
     }
 
     pub fn params(&self, mode: StreamingMode) -> ModeParams {
@@ -268,11 +318,23 @@ impl Model {
         let t0 = std::time::Instant::now();
         let sub = self.proc.subsampling_factor;
         let hidden = self.hidden_size();
+        let raw_chunks = self.streaming_chunks(samples, mode)?;
+        // One batched embed for the whole session instead of one synchronous GPU
+        // round-trip per chunk. The rows are independent, so this is bit-identical.
+        let embeds_all: Vec<Vec<f32>> = match &self.accel {
+            Some(g) => g.borrow_mut().embed_mel_batch(&raw_chunks)?,
+            None => {
+                let mut v = Vec::with_capacity(raw_chunks.len());
+                for c in &raw_chunks {
+                    v.push(self.embed_features(&c.mel, c.num_mel_frames)?);
+                }
+                v
+            }
+        };
         let mut chunks = Vec::new();
-        for c in self.streaming_chunks(samples, mode)? {
+        for (c, embeds) in raw_chunks.iter().zip(embeds_all) {
             // every streaming chunk is fully valid, so the mask is all-true; the
             // processor trims to the valid frames and leaves nothing masked out
-            let embeds = self.embed_features(&c.mel, c.num_mel_frames)?;
             let groups = embeds.len() / hidden;
             debug_assert_eq!(groups * sub, c.num_mel_frames.div_ceil(sub) * sub);
             chunks.push((embeds, groups - c.lookahead, c.num_mel_frames));
@@ -330,7 +392,7 @@ impl Model {
         cap: usize,
         logits: &mut Vec<f32>,
         mut capture: Option<&mut Vec<ChunkTrace>>,
-    ) -> usize {
+    ) -> Result<usize> {
         let (sub, ns, hidden) = (self.proc.subsampling_factor, self.num_speakers(), self.hidden_size());
         let t_step = std::time::Instant::now();
         let prefix = cache.prefix();
@@ -358,8 +420,8 @@ impl Model {
                 (Vec::new(), step_logits)
             }
         } else {
-            let (enc_out, _) = self.tower.forward_embeds(&window, Some(valid), 0, &[]);
-            let step_logits = self.head.forward(&enc_out, frames);
+            let (enc_out, _) = self.cpu_tower()?.forward_embeds(&window, Some(valid), 0, &[]);
+            let step_logits = self.cpu_head()?.forward(&enc_out, frames);
             (enc_out, step_logits)
         };
         let t_gpu = std::time::Instant::now();
@@ -424,7 +486,7 @@ impl Model {
                 t_slice.elapsed().as_secs_f64() * 1e3,
             );
         }
-        keep
+        Ok(keep)
     }
 
     /// Drive [`step`](Self::step) over every window, in order.
@@ -450,14 +512,14 @@ impl Model {
                         usize::MAX,
                         &mut logits,
                         capture.as_deref_mut(),
-                    );
+                    )?;
                     num_chunks += 1;
                 }
             }
             Inputs::Streaming { chunks } => {
                 for (embeds, n_chunk, n_mel) in &chunks {
                     let mask = vec![true; embeds.len() / hidden];
-                    self.step(&mut cache, embeds, &mask, *n_chunk, *n_mel, &mut logits, None);
+                    self.step(&mut cache, embeds, &mask, *n_chunk, *n_mel, &mut logits, None)?;
                     num_chunks += 1;
                 }
             }
@@ -473,7 +535,7 @@ impl Model {
                         usize::MAX,
                         &mut logits,
                         capture.as_deref_mut(),
-                    );
+                    )?;
                     num_chunks += 1;
                 }
             }

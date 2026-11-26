@@ -16,7 +16,8 @@
 use std::path::PathBuf;
 
 use nemotron3_diarization_wgpu::{
-    extract_speaker_dict, frame_duration, read_audio, Model, StreamingMode,
+    extract_speaker_dict, frame_duration, list_devices, read_audio, DeviceSelector, Model,
+    StreamingMode,
 };
 
 const MODES: [(&str, StreamingMode); 4] = [
@@ -28,19 +29,36 @@ const MODES: [(&str, StreamingMode); 4] = [
 
 /// Where to look for `model.safetensors` when `--model` is not given.
 ///
-/// The reference project (which owns the weights) is normally checked out as a
-/// sibling directory, so try that first and fall back to an in-tree `models/`.
+/// An in-tree `models/` first (that is where this repository's own checkout keeps
+/// them), then the reference project as a sibling directory, then a sibling
+/// `models/`.
 fn default_model_dir() -> PathBuf {
     const NAME: &str = "Nemotron-3-Diarization";
-    for cand in [
+    let candidates = [
+        PathBuf::from("models").join(NAME),
         PathBuf::from("../nemotron3-diarization/models").join(NAME),
         PathBuf::from("../models").join(NAME),
-    ] {
+    ];
+    for cand in &candidates {
         if cand.join("model.safetensors").exists() {
-            return cand;
+            return cand.clone();
         }
     }
-    PathBuf::from("../models").join(NAME)
+    candidates[0].clone()
+}
+
+/// `--list-devices`: the sorted adapter list `--device #N` indexes into.
+fn print_devices() -> anyhow::Result<()> {
+    let devices = list_devices()?;
+    if devices.is_empty() {
+        println!("no wgpu adapters found");
+        return Ok(());
+    }
+    println!("#   {:<32} {:<8} {:<14} driver", "adapter", "backend", "type");
+    for (i, d) in devices.iter().enumerate() {
+        println!("{i:<3} {:<32} {:<8} {:<14} {}", d.name, d.backend, format!("{:?}", d.device_type), d.driver);
+    }
+    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,6 +72,8 @@ fn main() -> anyhow::Result<()> {
     let mut out: Option<PathBuf> = None;
     let mut threshold = 0.5f32;
     let mut use_gpu = false;
+    let mut device: Option<String> = None;
+    let mut want_devices = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -80,9 +100,21 @@ fn main() -> anyhow::Result<()> {
                 threshold = args.get(i).ok_or_else(|| anyhow::anyhow!("--threshold needs a value"))?.parse()?;
             }
             "--gpu" => use_gpu = true,
+            "--cpu" => use_gpu = false,
+            "--device" => {
+                i += 1;
+                device = Some(
+                    args.get(i)
+                        .ok_or_else(|| anyhow::anyhow!("--device needs a value"))?
+                        .clone(),
+                );
+            }
+            "--list-devices" => want_devices = true,
             "-h" | "--help" => {
-                println!("usage: diarize <audio.wav|audio.npy> [--mode MODE] [--model DIR] [--out FILE] [--gpu]");
+                println!("usage: diarize <audio.wav|audio.npy> [--mode MODE] [--model DIR] [--out FILE] [--gpu | --cpu | --device SPEC]");
                 println!("modes: offline, low_latency, very_low_latency, ultra_low_latency");
+                println!("       --device auto|cpu|gpu|vulkan[:N]|metal[:N]|dx12[:N]|gl[:N]|#N|NAME");
+                println!("       --list-devices  print the adapter list --device #N indexes into");
                 return Ok(());
             }
             other if other.starts_with("--") => anyhow::bail!("unknown flag {other}"),
@@ -90,19 +122,24 @@ fn main() -> anyhow::Result<()> {
         }
         i += 1;
     }
+    if want_devices {
+        return print_devices();
+    }
     let audio = audio.ok_or_else(|| anyhow::anyhow!("no audio file given (try --help)"))?;
+    // `--device` wins; otherwise `--gpu` keeps its historical meaning and the default
+    // stays the pure CPU path.
+    let selector = match (&device, use_gpu) {
+        (Some(spec), _) => DeviceSelector::parse(spec)?,
+        (None, true) => DeviceSelector::Gpu,
+        (None, false) => DeviceSelector::Cpu,
+    };
 
     let t0 = std::time::Instant::now();
     let samples = read_audio(&audio)?;
-    let model = if use_gpu {
-        let m = Model::load_gpu(&model_dir)?;
-        if let Some(d) = m.gpu_describe() {
-            eprintln!("gpu: {d}");
-        }
-        m
-    } else {
-        Model::load(&model_dir)?
-    };
+    let model = Model::load_with_device(&model_dir, &selector)?;
+    if let Some(d) = model.gpu_describe() {
+        eprintln!("gpu: {d}");
+    }
     let loaded = t0.elapsed().as_secs_f64();
 
     let t1 = std::time::Instant::now();

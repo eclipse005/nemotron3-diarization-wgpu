@@ -5,7 +5,10 @@
 //! They hang off `GpuEngine` because they poke its buffers and bind groups
 //! directly.
 
-use super::{GEMM_BN, P, S_ADD, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_PV, S_QK, S_QKV, S_ROPE, S_SM, GpuEngine, attn_gemms, gemm_bm};
+use super::{
+    attn_gemms, GpuEngine, P, S_ADD, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_PV, S_QK, S_QKV,
+    S_ROPE, S_SM,
+};
 use crate::weights::Weights;
 
 impl GpuEngine {
@@ -31,13 +34,14 @@ impl GpuEngine {
     pub fn bench_gemm(&mut self, seq: u32, iters: u32) -> (f64, f64) {
         let h = self.cfg.hidden_size as u32;
         self.k.write_uniform(&self.unis.qkv, seq, 3 * h, h, 0);
-        let gx = (3 * h).div_ceil(GEMM_BN);
+        let tiles = self.k.tiles();
+        let gx = (3 * h).div_ceil(tiles.linear_bn);
         // Must match the pipeline's row tile. Using the `GEMM_BM` constant here
         // dispatches a 128-row grid against the 64-row instantiation, which computes
         // only the first half of the output while the TFLOP/s figure still divides
         // by the full flop count -- an invented ~50% speedup. Every grid that feeds
         // a shared `gemm_p` pipeline needs this, not just the ones on the hot path.
-        let gy = seq.div_ceil(gemm_bm());
+        let gy = seq.div_ceil(tiles.linear_bm);
         let gemm_p = self.k.pipes().gemm.clone();
         let bg = self.layer_bg[0].qkv.clone();
         let mut enc = self.k.encoder();
@@ -102,8 +106,9 @@ impl GpuEngine {
         self.k.write_uniform(&self.unis.chk, m, n, k, 1);
         let gemm_p = self.k.pipes().gemm.clone();
         let bg = self.k.bind5(&gemm_p, &abuf, &wbuf, &bbuf, &cbuf, &self.unis.chk);
-        let gx = n.div_ceil(GEMM_BN);
-        let gy = m.div_ceil(gemm_bm());
+        let tiles = self.k.tiles();
+        let gx = n.div_ceil(tiles.linear_bn);
+        let gy = m.div_ceil(tiles.linear_bm);
         let mut enc = self.k.encoder();
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -153,7 +158,7 @@ impl GpuEngine {
         }
         let qkvbuf = self.k.upload_new("chk_qkv", &aw);
         let cbuf = self.k.storage("chk_qc", (heads * seq * seq) as usize);
-        let (qk, _) = attn_gemms(seq, heads, hd, hidden);
+        let (qk, _) = attn_gemms(seq, heads, hd, hidden, self.k.tiles());
         self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
         let p = self.k.pipes().gemm_strided.clone();
         let bg = self.k.bind5(&p, &qkvbuf, &qkvbuf, &qkvbuf, &cbuf, &self.unis.attn_qk);
@@ -223,7 +228,7 @@ impl GpuEngine {
             enc.copy_buffer_to_buffer(&vbuf, (2 * nn * 4) as u64, &cbuf, 0, (seq * hidden) as u64 * 4);
             self.k.submit(enc);
         }
-        let (_, pv) = attn_gemms(seq, heads, hd, hidden);
+        let (_, pv) = attn_gemms(seq, heads, hd, hidden, self.k.tiles());
         self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
         let p = self.k.pipes().gemm_n64.clone();
         let bg = self.k.bind5(&p, &sbuf, &vbuf, &vbuf, &cbuf, &self.unis.attn_pv);
@@ -393,8 +398,9 @@ impl GpuEngine {
         let c2 = self.k.storage("cc_c2", seq as usize * h);
         self.k.write_uniform(&self.unis.chk, seq, n, k, 0);
         let p = self.k.pipes().gemm.clone();
-        let gx = n.div_ceil(GEMM_BN);
-        let gy = seq.div_ceil(gemm_bm());
+        let tiles = self.k.tiles();
+        let gx = n.div_ceil(tiles.linear_bn);
+        let gy = seq.div_ceil(tiles.linear_bm);
         let b1 = self.k.bind5(&p, &a1, &w, &self.k.dummy_bias(), &c1, &self.unis.chk);
         let b2 = self.k.bind5(&p, &a2, &w, &self.k.dummy_bias(), &c2, &self.unis.chk);
         // chained: a1 -> c1 -> a1' so the second dispatch must wait for the first
@@ -467,8 +473,9 @@ impl GpuEngine {
             &self.scratch.qkv,
             &self.unis.qkv,
         );
-        let gx = (3 * h as u32).div_ceil(GEMM_BN);
-        let gy = seq.div_ceil(gemm_bm());
+        let tiles = self.k.tiles();
+        let gx = (3 * h as u32).div_ceil(tiles.linear_bn);
+        let gy = seq.div_ceil(tiles.linear_bm);
         let mut enc = self.k.encoder();
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -601,7 +608,7 @@ impl GpuEngine {
         self.k.write_uniform(&self.unis.qkv, seq, 3 * h as u32, h as u32, 0);
         self.k.write_uniform6(&self.unis.rope, seq, nh, hd, 0, 3 * h as u32);
         self.k.write_uniform6(&self.unis.rope_k, seq, nh, hd, h as u32, 3 * h as u32);
-        let (qk, pv) = attn_gemms(seq, nh, hd, h as u32);
+        let (qk, pv) = attn_gemms(seq, nh, hd, h as u32, self.k.tiles());
         self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
         self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
         self.k.write_uniform(&self.unis.attn_sm, seq * nh, seq, seq, scale.to_bits());
@@ -619,7 +626,12 @@ impl GpuEngine {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&gemm_p);
             pass.set_bind_group(0, &self.layer_bg[0].qkv, &[]);
-            pass.dispatch_workgroups((3 * h as u32).div_ceil(GEMM_BN), seq.div_ceil(gemm_bm()), 1);
+            let tiles = self.k.tiles();
+            pass.dispatch_workgroups(
+                (3 * h as u32).div_ceil(tiles.linear_bn),
+                seq.div_ceil(tiles.linear_bm),
+                1,
+            );
         }
         self.k.submit(enc);
         // The GEMM writes `[seq, 3*h]` row-major, so the three blocks are
@@ -797,10 +809,11 @@ impl GpuEngine {
         self.k.write_uniform6(&self.unis.rope, seq, nh, hd, 0, 3 * h);
         self.k.write_uniform6(&self.unis.rope_k, seq, nh, hd, h, 3 * h);
 
-        let gx = h.div_ceil(GEMM_BN);
-        let gx_qkv = (3 * h).div_ceil(GEMM_BN);
-        let gy = seq.div_ceil(gemm_bm());
-        let gx_fc1 = inter.div_ceil(GEMM_BN);
+        let tiles = self.k.tiles();
+        let gx = h.div_ceil(tiles.linear_bn);
+        let gx_qkv = (3 * h).div_ceil(tiles.linear_bn);
+        let gy = seq.div_ceil(tiles.linear_bm);
+        let gx_fc1 = inter.div_ceil(tiles.linear_bn);
         let ln_p = self.k.pipes().ln.clone();
         let gemm_p = self.k.pipes().gemm.clone();
         let qk_p = self.k.pipes().gemm_strided.clone();
@@ -809,7 +822,7 @@ impl GpuEngine {
         let rope_p = self.k.pipes().rope.clone();
         let add_p = self.k.pipes().add.clone();
         let unary_p = self.k.pipes().unary.clone();
-        let (qk, pv) = attn_gemms(seq, nh, hd, h);
+        let (qk, pv) = attn_gemms(seq, nh, hd, h, tiles);
         self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
         self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
         self.k.write_uniform(&self.unis.attn_sm, seq * nh, seq, valid, (1.0 / (hd as f32).sqrt()).to_bits());
@@ -840,11 +853,14 @@ impl GpuEngine {
                         pass.dispatch_workgroups(gx_qkv, gy, 1);
                     }
                     if mask & S_ROPE != 0 {
+                        // One thread per (row, head, pair): the dispatch is
+                        // `seq * heads * hd / 2`, not `seq * heads`.
+                        let rope_g = (seq * nh * (hd / 2)).div_ceil(64);
                         pass.set_pipeline(&rope_p);
                         pass.set_bind_group(0, &self.shared_bg.rope_q, &[]);
-                        pass.dispatch_workgroups((seq * nh).div_ceil(64), 1, 1);
+                        pass.dispatch_workgroups(rope_g, 1, 1);
                         pass.set_bind_group(0, &self.shared_bg.rope_k, &[]);
-                        pass.dispatch_workgroups((seq * nh).div_ceil(64), 1, 1);
+                        pass.dispatch_workgroups(rope_g, 1, 1);
                     }
                     if mask & S_QK != 0 {
                         pass.set_pipeline(&qk_p);

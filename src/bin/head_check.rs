@@ -106,7 +106,8 @@ fn main() -> anyhow::Result<()> {
     let ref_hidden: Vec<f32> = (0..take * hidden)
         .map(|i| final_ln.data[i] as f32)
         .collect();
-    let got = model.head.forward(&ref_hidden, take);
+    let head = model.head.as_ref().expect("head_check loads the CPU model");
+    let got = head.forward(&ref_hidden, take);
     let want_frames = (model.cfg.chunk_length * model.proc.subsampling_factor).min(frames_ref.rows());
     let rc = frames_ref.cols();
 

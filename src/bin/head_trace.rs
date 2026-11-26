@@ -29,7 +29,8 @@ fn main() -> anyhow::Result<()> {
     };
     let x: Vec<f32> = rd("in")?.into_iter().map(|v| v as f32).collect();
     let n = x.len() / 512;
-    let t = model.head.trace(&x, n);
+    let head = model.head.as_ref().expect("head_trace loads the CPU model");
+    let t = head.trace(&x, n);
     let show = |name: &str, got: &[f32], want: &[f64], rows: usize, cols: usize| {
         let d: f64 = got.iter().zip(want).map(|(a, b)| (*a as f64 - *b).abs()).fold(0.0, f64::max);
         println!("{name:<12} maxdiff {d:.3e}");

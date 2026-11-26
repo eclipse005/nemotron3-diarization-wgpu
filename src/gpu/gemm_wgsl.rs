@@ -56,31 +56,154 @@ pub fn gemm_bm() -> u32 {
 /// The non-strided instantiation emits the exact index expressions the linear
 /// layers were validated with; the shared-memory layout is the same k-major
 /// `vec4` arrangement, so its results are bit-identical.
-pub(crate) fn gemm_wgsl_t(tm: usize, tn: usize, strided: bool, abl: u8, lds_pipe: bool) -> String {
-    // `half_split` is on by default for every 8x8 instantiation. The linear one is
-    // covered by GEMM_CHECK (eight shapes) and the strided attention pair by
-    // ATTN_GEMM_CHECK (six seq values each); both are worth re-running after any
-    // change here. `gemm_n64` is 8x4, so `bm == 128 && bn == 128` fails and it keeps
-    // the packed read automatically.
-    // BK is only tunable for the linear instantiation *by default*: the strided
-    // ones have `k == head_dim` (QK) or `k == seq` (PV), neither of which is a
-    // multiple of BK in general, and the kernel carries no per-element k guard.
-    //
-    // `GEMM_BK_STRIDED` opts in anyway, and it is safe for both after all: the
-    // staging load is guarded (`if (... && ka < g.k) la = 0.0`) and the store
-    // copies those zeros into the shared tile, so a k-tile that runs past the end
-    // of K multiplies by zero and contributes nothing. What it costs is the wasted
-    // FFMA of the overhang. The motivation is that QK's `k == head_dim == 64`
-    // gives only 4 k-tiles at BK = 16, so the two `workgroupBarrier`s per k-tile
-    // are amortised over 8x less work than in the linear GEMM (`k == 512`, 32
-    // k-tiles) -- which is the whole of the measured QK-vs-PV gap
-    // (0.449 vs 0.655 TFLOP/s, PV having 24 k-tiles to QK's 4).
-    let bk = if strided {
-        std::env::var("GEMM_BK_STRIDED").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
-    } else {
-        std::env::var("GEMM_BK").ok().and_then(|v| v.parse().ok()).unwrap_or(16)
-    };
-    gemm_wgsl_bk(tm, tn, strided, abl, lds_pipe, bk, std::env::var_os("GEMM_NOHALF").is_none(), std::env::var_os("GEMM_DB").is_some(), std::env::var_os("GEMM_PIPE").is_some(), std::env::var_os("GEMM_NOPADCOAL").is_none())
+/// Tile shape and layout flags for one GEMM instantiation.
+///
+/// `bm`/`bn` are the *output* tile (`bm = 16 * tm`), `bk` the k-tile, and the three
+/// flags are the layout choices [`gemm_wgsl_bk`] understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinearGemmConfig {
+    pub tm: usize,
+    pub tn: usize,
+    pub bm: usize,
+    pub bn: usize,
+    pub bk: usize,
+    pub padcoal: bool,
+    pub dbuf: bool,
+    pub half_split: bool,
+}
+
+impl LinearGemmConfig {
+    fn new(tm: usize, tn: usize, bk: usize, padcoal: bool, dbuf: bool) -> Self {
+        let bm = 16 * tm;
+        let bn = 16 * tn;
+        // Half-split needs `BN == 128` to have two 64-wide halves and `TN == 8` to
+        // fill one; `TM` may be 8 (128x128) or 4 (64x128).
+        let half_split = tn == 8 && bn == 128 && (tm == 8 || tm == 4);
+        // `padcoal`'s lane map assigns four slots per warp, so it only expresses the
+        // 32-slot planes a 128x128 tile has.
+        let padcoal = padcoal && bm == 128 && bn == 128 && half_split;
+        Self { tm, tn, bm, bn, bk, padcoal, dbuf, half_split }
+    }
+
+    pub fn shared_bytes(&self) -> usize {
+        gemm_shared_bytes(self.bm, self.bn, self.bk, self.padcoal, self.dbuf)
+    }
+}
+
+/// Workgroup storage a GEMM instantiation needs: `A4 + B4`, 16 B per `vec4`.
+///
+/// This is the number that has to fit `max_compute_workgroup_storage_size`. WebGPU
+/// guarantees only 16 KiB, while the padded 128x128x16 tile all the measurements in
+/// this file were taken on needs 16,896 B — 512 B over the floor, which is why the
+/// tuned port cannot even create its pipeline on a conformant 16 KiB adapter.
+pub fn gemm_shared_bytes(bm: usize, bn: usize, bk: usize, padcoal: bool, dbuf: bool) -> usize {
+    let aq = bm / 4;
+    let bq = bn / 4;
+    let (ast, bst) = if padcoal { (aq + 1, bq + 1) } else { (aq, bq) };
+    let nbuf = if dbuf { 2 } else { 1 };
+    (bk * ast + bk * bst) * nbuf * 16
+}
+
+/// Workgroup storage of the tuned 128x128x16 padded tile.
+pub const DEFAULT_WG_STORAGE: u32 = 16_896;
+
+/// Ceiling for the compact fallback tile: comfortably under the 16 KiB floor, so a
+/// driver that reports exactly 16,384 B still has room for its own book-keeping.
+pub const COMPACT_WG_STORAGE: usize = 12_288;
+
+/// Pick the linear-layer tile that fits `max_wg_storage`.
+///
+/// * `>= 16,896 B` (a desktop Vulkan adapter reports 32–64 KiB) keeps the tuned
+///   128x128x16 tile with `padcoal` on, or 64x128x16 when `GEMM_BM=64` asks for it.
+/// * `< 16,896 B` (the WebGPU 16 KiB floor) disables `padcoal` and `dbuf` and drops
+///   to 64x128x16 = 12,288 B — under the floor *and* still satisfying the staging
+///   lane-map assert (`aq = 16`, `tpi = 16`, `sga = 1`).
+/// * a double-buffering request that does not fit falls back to `dbuf = false`
+///   instead of failing pipeline creation.
+pub fn select_linear_gemm_config(
+    max_wg_storage: u32,
+    want_bm64: bool,
+    want_bk: usize,
+    want_dbuf: bool,
+    want_padcoal: bool,
+) -> LinearGemmConfig {
+    let (tm, tn) = if want_bm64 { (4, 8) } else { (8, 8) };
+    let limit = max_wg_storage as usize;
+    if limit < DEFAULT_WG_STORAGE as usize {
+        let bk = want_bk.min(16);
+        let mut cfg = LinearGemmConfig::new(4, 8, bk, false, false);
+        if cfg.shared_bytes() > limit {
+            cfg = LinearGemmConfig::new(4, 4, bk, false, false);
+        }
+        debug_assert!(cfg.shared_bytes() <= COMPACT_WG_STORAGE);
+        return cfg;
+    }
+    let mut cfg = LinearGemmConfig::new(tm, tn, want_bk, want_padcoal, want_dbuf);
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(cfg.tm, cfg.tn, cfg.bk, cfg.padcoal, false);
+    }
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(cfg.tm, cfg.tn, cfg.bk, false, false);
+    }
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(4, 8, cfg.bk.min(16), false, false);
+    }
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(4, 4, cfg.bk.min(16), false, false);
+    }
+    cfg
+}
+
+/// The same selection for the two strided attention GEMMs.
+///
+/// QK is 128x128x16 (16,384 B) and PV 128x64x16 (12,288 B) on a desktop adapter. On
+/// a 16 KiB adapter QK drops to 64x64x16 (8,192 B), and PV drops to the same tile
+/// when even its own does not fit. Double buffering is dropped before any tile is
+/// shrunk.
+pub fn select_strided_gemm_config(
+    max_wg_storage: u32,
+    want_tm: usize,
+    want_tn: usize,
+    want_bk: usize,
+    want_dbuf: bool,
+) -> LinearGemmConfig {
+    let limit = max_wg_storage as usize;
+    let mut cfg = LinearGemmConfig::new(want_tm, want_tn, want_bk, false, want_dbuf);
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(cfg.tm, cfg.tn, cfg.bk, false, false);
+    }
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(cfg.tm, cfg.tn, cfg.bk.min(16), false, false);
+    }
+    if cfg.shared_bytes() > limit {
+        cfg = LinearGemmConfig::new(4, 4, cfg.bk.min(16), false, false);
+    }
+    cfg
+}
+
+/// Emit the WGSL for one instantiation. `GEMM_ABLATE`, `GEMM_LDSPI` and `GEMM_PIPE`
+/// are still read here: they are kernel ablations, not tile choices.
+///
+/// `BK` is only tunable for the linear instantiation *by default*: the strided ones
+/// have `k == head_dim` (QK) or `k == seq` (PV), neither of which is a multiple of
+/// `BK` in general, and the kernel carries no per-element k guard.
+///
+/// `GEMM_BK_STRIDED` opts in anyway, and it is safe for both after all: the staging
+/// load is guarded (`if (... && ka < g.k) la = 0.0`) and the store copies those zeros
+/// into the shared tile, so a k-tile that runs past the end of K multiplies by zero
+/// and contributes nothing. What it costs is the wasted FFMA of the overhang. The
+/// motivation is that QK's `k == head_dim == 64` gives only 4 k-tiles at BK = 16, so
+/// the two `workgroupBarrier`s per k-tile are amortised over 8x less work than in the
+/// linear GEMM (`k == 512`, 32 k-tiles) -- which is the whole of the measured
+/// QK-vs-PV gap (0.449 vs 0.655 TFLOP/s, PV having 24 k-tiles to QK's 4).
+pub(crate) fn gemm_wgsl_cfg(cfg: &LinearGemmConfig, strided: bool) -> String {
+    let abl: u8 = std::env::var("GEMM_ABLATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let lds_pipe = std::env::var_os("GEMM_LDSPI").is_some();
+    let pipe = std::env::var_os("GEMM_PIPE").is_some();
+    gemm_wgsl_bk(
+        cfg.tm, cfg.tn, strided, abl, lds_pipe, cfg.bk, cfg.half_split, cfg.dbuf, pipe,
+        cfg.padcoal,
+    )
 }
 
 /// `half_split` moves a thread's 8x8 register tile to the two 4-wide halves of the
@@ -105,11 +228,9 @@ pub(crate) fn gemm_wgsl_t(tm: usize, tn: usize, strided: bool, abl: u8, lds_pipe
 /// 1.160 / 1.175 / 1.073 TFLOP/s for seq 64 / 128 / 256 / 380 / 512 / 684.
 pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pipe: bool, bk: usize, half_split: bool, dbuf: bool, pipe: bool, padcoal: bool) -> String {
     const TX: usize = 16;
-    const TY: usize = 16;
     // BK is pinned at 16: the staging lane map is `kid = (pos/128)*(BK/2) + (pos%128)/16`
     // with two float4 stores per thread, which tiles exactly 16 k-planes x 32 slots.
     // BK = 8 would make the second half address planes 8..11, i.e. past the tile.
-    let BK: usize = bk;
     let vgm = tm / 4;
     let vgn = tn / 4;
     let bm = TX * tm;
@@ -156,11 +277,11 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
     // thread is still reading `buf` is safe because the single barrier at the end of
     // the previous iteration already separated the reads of `buf^1` from these
     // writes, so one barrier per k-tile suffices instead of two.
-    let nak = BK * astride;
-    let nbk = BK * bstride;
+    let nak = bk * astride;
+    let nbk = bk * bstride;
     let nbuf = if dbuf { 2usize } else { 1usize };
-    let nakN = nak * nbuf;
-    let nbkN = nbk * nbuf;
+    let nak_n = nak * nbuf;
+    let nbk_n = nbk * nbuf;
     // Staging lane map. 256 threads each stage `sgroups` 4-row groups, so a k-plane
     // is covered by `TPI = 256/BK` threads and each of them owns `Q/TPI` slots.
     //   BK = 16: TPI 16, 2 groups -> plane = pos/16, slot = (pos%16)*2 + v   (was
@@ -214,24 +335,24 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
     // assert below fires at pipeline creation. So `GEMM_BK=8` does not currently
     // run at all -- whatever BK=8 numbers exist in the history predate that
     // conflict and cannot be reproduced from this tree.
-    let tpi = 256 / BK;
+    let tpi = 256 / bk;
     let coalesce = !padcoal
         && !strided
         && std::env::var_os("GEMM_COAL").is_some()
-        && aq % BK == 0
-        && bq % BK == 0;
+        && aq % bk == 0
+        && bq % bk == 0;
     let (sga, sgb) = if padcoal {
-        (BK / 8, BK / 8)
+        (bk / 8, bk / 8)
     } else if coalesce {
-        (aq / BK, bq / BK)
+        (aq / bk, bq / bk)
     } else {
         (aq / tpi, bq / tpi)
     };
     assert!(
         if padcoal {
-            BK % 8 == 0 && 256 * sga == BK * aq && 256 * sgb == BK * bq
+            bk % 8 == 0 && 256 * sga == bk * aq && 256 * sgb == bk * bq
         } else if coalesce {
-            BK * sga == aq && BK * sgb == bq
+            bk * sga == aq && bk * sgb == bq
         } else {
             tpi * sga == aq && tpi * sgb == bq
         },
@@ -278,12 +399,12 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
          @group(0) @binding(4) var<uniform> g: G;\n",
     );
     s.push_str(&format!(
-        "const BM: u32 = {bm}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {BK}u;\nconst TPI: u32 = {tpi}u;\n\
+        "const BM: u32 = {bm}u;\nconst BN: u32 = {bn}u;\nconst BK: u32 = {bk}u;\nconst TPI: u32 = {tpi}u;\n\
          const TM: u32 = {tm}u;\nconst TN: u32 = {tn}u;\n\
          const VGM: u32 = {vgm}u;\nconst VGN: u32 = {vgn}u;\n\
          const AST: u32 = {astride}u;\nconst BST: u32 = {bstride}u;\n\
-         var<workgroup> A4: array<vec4<f32>, {nakN}>;\n\
-         var<workgroup> B4: array<vec4<f32>, {nbkN}>;\n"
+         var<workgroup> A4: array<vec4<f32>, {nak_n}>;\n\
+         var<workgroup> B4: array<vec4<f32>, {nbk_n}>;\n"
     ));
     let zbases = if strided {
         "let abase = g.a_base + wgid.z * g.a_zs;\nlet wbase = g.w_base + wgid.z * g.w_zs;\nlet cbase = g.c_base + wgid.z * g.c_zs;\n"
@@ -338,7 +459,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
         if padcoal {
             "aslot".to_string()
         } else if coalesce {
-            format!("aslot + {}u", v * BK)
+            format!("aslot + {}u", v * bk)
         } else {
             format!("aslot + {v}u")
         }
@@ -354,7 +475,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
         if padcoal {
             format!("aslot * 4u + {e}u")
         } else if coalesce {
-            format!("(aslot + {}u) * 4u + {e}u", v * BK)
+            format!("(aslot + {}u) * 4u + {e}u", v * bk)
         } else {
             format!("(aslot + {v}u) * 4u + {e}u")
         }
@@ -382,7 +503,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
         if padcoal {
             "bslot".to_string()
         } else if coalesce {
-            format!("bslot + {}u", v * BK)
+            format!("bslot + {}u", v * bk)
         } else {
             format!("bslot + {v}u")
         }
@@ -398,7 +519,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
         if padcoal {
             format!("bslot * 4u + {e}u")
         } else if coalesce {
-            format!("(bslot + {}u) * 4u + {e}u", v * BK)
+            format!("(bslot + {}u) * 4u + {e}u", v * bk)
         } else {
             format!("(bslot + {v}u) * 4u + {e}u")
         }
@@ -533,7 +654,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
     // `u`'s FMAs cover step `u+1`'s LDS latency. The two barriers per k-tile put
     // all eight warps of a workgroup in lockstep, so without this they reach the
     // LDS together and stall together. Costs one extra k-step of fragments.
-    let steps: Vec<usize> = if lds_pipe { (0..BK / 4).collect() } else { Vec::new() };
+    let steps: Vec<usize> = if lds_pipe { (0..bk / 4).collect() } else { Vec::new() };
     if lds_pipe {
         for v in 0..vgm {
             s.push_str(&format!("   let av_0_{v} = A4[buf * {nak}u + (q0 + 0u) * AST + {slot}];\n", slot = a_read_slot(v)));
@@ -545,7 +666,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
     for u in steps.iter().copied() {
         if lds_pipe {
             let nu = u + 1;
-            if nu < BK / 4 {
+            if nu < bk / 4 {
                 for v in 0..vgm {
                     s.push_str(&format!("   let av_{nu}_{v} = A4[buf * {nak}u + (q0 + {nu}u) * AST + {slot}];\n", slot = a_read_slot(v)));
                 }
@@ -562,7 +683,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
             }
         }
     }
-    for u in 0..BK / 4 {
+    for u in 0..bk / 4 {
         if lds_pipe || abl == 2 { break; }
         for v in 0..vgm {
             s.push_str(&format!("   let av_{u}_{v} = A4[buf * {nak}u + (q0 + {u}u) * AST + {slot}];\n", slot = a_read_slot(v)));
@@ -581,7 +702,7 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
     // step by BK/4, not 4: the inner loop covers `u` in 0..BK/4, so a hardcoded
     // step of 4 reads planes {0..3}, {4..7}.. and silently skips 2,3 and 6,7 when
     // BK is 8.
-    s.push_str(&format!("   q0 = q0 + {}u;\n  }}\n", BK / 4));
+    s.push_str(&format!("   q0 = q0 + {}u;\n  }}\n", bk / 4));
     if pipe {
         s.push_str("  workgroupBarrier();\n  k0 = kn;\n }\n");
     } else if dbuf {
@@ -640,53 +761,6 @@ pub(crate) fn gemm_wgsl_bk(tm: usize, tn: usize, strided: bool, abl: u8, lds_pip
     s
 }
 
-/// Linear layers: `C[m,n] = A[m,k] @ W[n,k]^T (+ bias[n])` with `A` and `W` both
-/// `[row, k]`, `k` contiguous.
-///
-/// 128x128 output tile, 128 threads, **16x8** register tile per thread, `BK = 16`,
-/// shared tile k-major (`S[k][row/4] = vec4(A[4c..4c+3][k])`) so the read side is
-/// one `vec4` per operand per k-step. Two things differ from the older 256-thread
-/// 8x8 kernel:
-///
-/// * **Staging is a stride-k gather, not a vector load.** Each thread reads four
-///   *rows* at one k with four scalar loads (`la_{v}_{e} = A[(m0 + slot*4 + e) *
-///   a_rs + abase + (kbase + kid)]`) and packs them into one `vec4`. A `vec4` load
-///   would fetch four consecutive k of a single row, which is the wrong shape for
-///   the transposed shared tile, so there is nothing to vectorise here. (An earlier
-///   doc comment claimed a coalesced 4x4 transposing load; that design is not in the
-///   code and the comment was wrong.)
-/// * **8x8 register tile, split into two halves.** See `gemm_wgsl_bk`: the packed
-///   mapping gives the B-side read a 4-way bank conflict, and the half-split
-///   mapping costs nothing because it only moves the read-side slot and the
-///   epilogue, never the staging.
-///
-/// `k` must be a multiple of `BK` — every linear layer in this model is
-/// (`512`, `2048`, `192`, `576`) — so the kernel carries no per-element k guard.
-pub(crate) fn gemm_wgsl() -> String {
-    let abl: u8 = std::env::var("GEMM_ABLATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    // GEMM_BM=64 switches the output tile to 64x128 with a 4x8 register tile. Its
-    // purpose is wave quantization, not per-block throughput: halving BM doubles
-    // the number of m-tiles, so the grid reaches 2*gx*gy128 tiles and the ragged
-    // last wave is a smaller fraction of the work. On sm_61 (`v11` in
-    // sgemm_hs.cu) that is +24..28% for seq 385..576 and -13..19% for seq <= 384
-    // and 641..768, because 4*gy128 is a multiple of the resident-slot count
-    // exactly when gy128 % 3 == 0. It is a probe, not the default.
-    let tm = match std::env::var("GEMM_BM").ok().as_deref() {
-        Some("64") => 4usize,
-        _ => 8usize,
-    };
-    gemm_wgsl_t(tm, 8, false, abl, std::env::var_os("GEMM_LDSPI").is_some())
-}
-
-/// The 64×128 instantiation of the *same* kernel, as its own pipeline, so a single
-/// dispatch can pick its row tile. Identical to `GEMM_BM=64` in every respect
-/// except that it does not re-tile the calls that do not want it — which is the
-/// whole point, see [`gemm_wave_bm`].
-pub(crate) fn gemm_wgsl_wide() -> String {
-    let abl: u8 = std::env::var("GEMM_ABLATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    gemm_wgsl_t(4, 8, false, abl, std::env::var_os("GEMM_LDSPI").is_some())
-}
-
 /// Resident workgroup slots of the linear GEMM: `__launch_bounds__(256, 2)` on
 /// sm_61 is 2 blocks/SM, and a 1050 Ti has 6 SMs. It is a property of the machine
 /// and the register count, not of the kernel, so it is an override rather than a
@@ -738,7 +812,6 @@ pub fn gemm_wave_bm(m: u32, n: u32) -> u32 {
     if !*ON.get_or_init(|| std::env::var_os("GEMM_WAVETILE").is_some()) {
         return GEMM_BM;
     }
-    let gx = n.div_ceil(GEMM_BN).max(1);
     let slots = gemm_slots();
     gemm_wave_pick(m, n, slots)
 }
@@ -768,18 +841,96 @@ pub fn gemm_wave_pick(m: u32, n: u32, slots: u32) -> u32 {
     }
 }
 
-/// Attention `QK^T`: same kernel, strided instantiation. `q`/`k`/`v` are
-/// `[seq, heads*hd]` row-major, so QK^T is a `K == head_dim` GEMM whose operands
-/// and result all carry a non-`k` row stride, and the head index rides in
-/// `workgroup_id.z`.
-pub(crate) fn gemm_strided_wgsl() -> String {
-    gemm_wgsl_t(8, 8, true, 0, false)
-}
-
-
 #[cfg(test)]
 mod wave_tile_tests {
-    use super::{gemm_wave_cost, gemm_wave_pick, GEMM_BM};
+    use super::{
+        gemm_shared_bytes, gemm_wave_cost, gemm_wave_pick, select_linear_gemm_config,
+        select_strided_gemm_config, COMPACT_WG_STORAGE, DEFAULT_WG_STORAGE, GEMM_BM,
+    };
+
+    /// The exact shared-memory footprint of each instantiation, which is the number
+    /// `max_compute_workgroup_storage_size` has to cover. The 16,896 B figure is why
+    /// the tuned tile needs more than the 16 KiB WebGPU floor.
+    #[test]
+    fn shared_bytes_match_the_generated_tiles() {
+        assert_eq!(gemm_shared_bytes(128, 128, 16, true, false), 16_896);
+        assert_eq!(gemm_shared_bytes(128, 128, 16, true, false), DEFAULT_WG_STORAGE as usize);
+        assert_eq!(gemm_shared_bytes(128, 128, 16, false, false), 16_384);
+        assert_eq!(gemm_shared_bytes(128, 128, 16, true, true), 2 * 16_896);
+        assert_eq!(gemm_shared_bytes(128, 128, 16, false, true), 2 * 16_384);
+        // the compact fallback and the strided pair
+        assert_eq!(gemm_shared_bytes(64, 128, 16, false, false), 12_288);
+        assert_eq!(gemm_shared_bytes(64, 64, 16, false, false), 8_192);
+        assert_eq!(gemm_shared_bytes(128, 64, 16, false, false), 12_288);
+    }
+
+    /// A desktop adapter keeps the tuned tile; the WebGPU floor gets a tile that
+    /// fits with room to spare and never the padded one.
+    #[test]
+    fn tile_selection_follows_the_storage_limit() {
+        // 49,152 B (the P104-100): 128x128x16 with padcoal, exactly as tuned.
+        let c = select_linear_gemm_config(49_152, false, 16, false, true);
+        assert_eq!((c.bm, c.bn, c.bk), (128, 128, 16));
+        assert!(c.padcoal && !c.dbuf && c.half_split);
+        assert_eq!(c.shared_bytes(), DEFAULT_WG_STORAGE as usize);
+
+        // 64-row probe on the same adapter.
+        let c = select_linear_gemm_config(49_152, true, 16, false, true);
+        assert_eq!((c.bm, c.bn), (64, 128));
+        assert!(!c.padcoal, "padcoal is a 128x128-only map");
+        assert!(c.shared_bytes() <= COMPACT_WG_STORAGE);
+
+        // 16 KiB floor: no padding, no double buffering, <= 12 KiB.
+        let c = select_linear_gemm_config(16_384, false, 16, false, true);
+        assert!(!c.padcoal && !c.dbuf);
+        assert!(c.shared_bytes() <= COMPACT_WG_STORAGE, "{} B", c.shared_bytes());
+        assert!(c.shared_bytes() <= 16_384);
+
+        // ... and the lane map still tiles: `aq % (256/bk) == 0` for both operands.
+        assert_eq!((c.bm / 4) % (256 / c.bk), 0);
+        assert_eq!((c.bn / 4) % (256 / c.bk), 0);
+
+        // 32 KiB: padding fits; double buffering does not.
+        let c = select_linear_gemm_config(32_768, false, 16, true, true);
+        assert!(c.padcoal);
+        assert!(!c.dbuf, "2 x 16,896 B exceeds 32 KiB");
+        assert!(c.shared_bytes() <= 32_768);
+
+        // 16 KiB floor even with GEMM_BK=32 requested: must clamp BK to stay <= 12 KiB.
+        let c = select_linear_gemm_config(16_384, false, 32, true, true);
+        assert!(!c.padcoal && !c.dbuf);
+        assert!(c.shared_bytes() <= COMPACT_WG_STORAGE, "{} B", c.shared_bytes());
+    }
+
+    /// `GEMM_DB` must never crash pipeline creation on a card that cannot hold two
+    /// tiles.
+    #[test]
+    fn double_buffering_falls_back_instead_of_overflowing() {
+        for limit in [16_384u32, 20_000, 32_768, 49_152, 65_536] {
+            for bm64 in [false, true] {
+                let c = select_linear_gemm_config(limit, bm64, 16, true, true);
+                assert!(
+                    c.shared_bytes() <= limit as usize,
+                    "limit {limit}: {} B",
+                    c.shared_bytes()
+                );
+            }
+            for (tm, tn) in [(8usize, 8usize), (8, 4)] {
+                let c = select_strided_gemm_config(limit, tm, tn, 16, true);
+                assert!(c.shared_bytes() <= limit as usize, "strided {limit}: {}", c.shared_bytes());
+            }
+        }
+        // Exactly the 16 KiB floor: QK's 128x128 tile is 16,384 B, which *fits*, so
+        // nothing is shrunk; one byte under and QK drops to 64x64.
+        let exact = select_strided_gemm_config(16_384, 8, 8, 16, false);
+        assert_eq!((exact.bm, exact.bn), (128, 128));
+        let tight = select_strided_gemm_config(16_383, 8, 8, 16, false);
+        assert_eq!((tight.bm, tight.bn), (64, 64));
+        assert_eq!(tight.shared_bytes(), 8_192);
+        // PV's 128x64 fits 16 KiB; it is kept.
+        let pv = select_strided_gemm_config(16_000, 8, 4, 16, false);
+        assert_eq!((pv.bm, pv.bn), (128, 64));
+    }
 
     /// 12 resident slots on a 6-SM sm_61 with `__launch_bounds__(256, 2)`.
     const SLOTS: u32 = 12;

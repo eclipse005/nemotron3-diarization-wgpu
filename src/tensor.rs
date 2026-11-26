@@ -57,6 +57,11 @@ pub fn linear(x: &[f32], rows: usize, cols: usize, w: &[f32], out: usize, bias: 
 }
 
 /// `y = a @ b` for row-major `[m, k] @ [k, n] -> [m, n]`, four columns at a time.
+///
+/// Only its unit test drives it today; the CPU reference path calls [`linear`] and
+/// the GPU path has its own kernel. Kept because it is the readable statement of the
+/// contract those two are checked against.
+#[allow(dead_code)]
 pub fn matmul(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     c.par_chunks_mut(n).enumerate().for_each(|(r, crow)| {
@@ -126,7 +131,7 @@ pub fn relu(x: &[f32], len: usize) -> Vec<f32> {
 
 /// Numerically stable softmax over the last dim, computed in f32 like the reference
 /// (`softmax(..., dtype=torch.float32)` in `eager_attention_forward`).
-pub fn softmax_last(x: &mut [f32], rows: usize, cols: usize) {
+pub fn softmax_last(x: &mut [f32], _rows: usize, cols: usize) {
     x.par_chunks_mut(cols).for_each(|row| {
         let max = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         if !max.is_finite() {
