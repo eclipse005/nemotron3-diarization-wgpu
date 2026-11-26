@@ -8,7 +8,11 @@
 //! * [`kernels`] — pipeline collection ([`Pipes`]) and the dispatch layer
 //!   ([`Kernels`]): bind groups, the uniform ring, the selected GEMM tiles and one
 //!   method per kernel.
-//! * [`gemm_wgsl`] — the GEMM WGSL template generator and tile selection.
+//! * [`gemm_wgsl`] — the two GEMM WGSL template families: the fused `vec4` linear
+//!   one (`C = epilogue(A @ W_T + bias)`, three tile tiers x four epilogues) and the
+//!   strided attention pair, plus the tile-selection policies.
+//! * [`row_ops_wgsl`] — the generated `ln` / `attn_sm` kernels, specialised on the
+//!   adapter's subgroup width.
 //! * [`shaders/*.wgsl`] — the fixed shaders, included with `include_str!`.
 //! * [`bench`] — kernel-level benchmark and validation probes (`gpu_check`).
 //!
@@ -30,17 +34,19 @@ pub mod bench;
 mod device;
 mod gemm_wgsl;
 mod kernels;
+mod row_ops_wgsl;
 
 pub use device::{
     api_rank, classify_subgroup_mode, device_class_rank, effective_max_binding_for, DeviceSelector,
     Gpu, SubgroupMode, Uploader,
 };
 pub use gemm_wgsl::{
-    gemm_bm, gemm_shared_bytes, gemm_wave_bm, select_linear_gemm_config,
-    select_strided_gemm_config, LinearGemmConfig, COMPACT_WG_STORAGE, DEFAULT_WG_STORAGE,
-    GEMM_BM, GEMM_BN,
+    gemm_shared_bytes, linear_gemm_wgsl, linear_prefers_narrow, pick_linear_tile,
+    select_linear_tiles, select_strided_gemm_config, GemmEpilogue, GemmTile, LinearGemmConfig,
+    GEMM_128X64_K32_BYTES, GEMM_64X64_K16_BYTES, GEMM_64X64_K32_BYTES,
 };
 pub use kernels::{GemmTiles, Kernels, StridedGemm};
+pub use row_ops_wgsl::{attn_sm_rows_per_wg, attn_sm_wgsl, ln_wgsl, LN_FAST_COLS};
 
 use crate::config::{AudioConfig, HeadConfig, ModelConfig};
 use crate::error::{DiarizationError, Result};
@@ -149,10 +155,8 @@ pub(crate) struct Unis {
     pub(crate) fc1: wgpu::Buffer,
     pub(crate) fc2: wgpu::Buffer,
     pub(crate) ln: wgpu::Buffer,
-    pub(crate) gelu: wgpu::Buffer,
-    pub(crate) add: wgpu::Buffer,
-    pub(crate) rope: wgpu::Buffer,
-    pub(crate) rope_k: wgpu::Buffer,
+    /// `seq, heads, hd, hidden, row_stride` for the single-dispatch Q+K RoPE.
+    pub(crate) rope_qk: wgpu::Buffer,
     pub(crate) attn_qk: wgpu::Buffer,
     pub(crate) attn_sm: wgpu::Buffer,
     pub(crate) attn_pv: wgpu::Buffer,
@@ -161,42 +165,37 @@ pub(crate) struct Unis {
     pub(crate) conv_gemm: wgpu::Buffer,
     pub(crate) dense: wgpu::Buffer,
     pub(crate) outp: wgpu::Buffer,
-    pub(crate) relu: wgpu::Buffer,
 }
 
+/// One layer's prebuilt bind groups.
+///
+/// All four linear GEMM bind groups are built against the family's single explicit
+/// `BindGroupLayout`, so the *same* bind group drives `128x64`, `64x64` and
+/// `64x64k16` and any of the four epilogues — `Kernels::linear` only changes the
+/// pipeline, never the bind group. The residual epilogues read and write
+/// `scratch.x` in place, which is why `o` and `fc2` bind `scratch.x` as their output
+/// instead of a separate accumulator buffer.
 pub(crate) struct LayerBg {
     pub(crate) ln1: wgpu::BindGroup,
     pub(crate) qkv: wgpu::BindGroup,
     pub(crate) o: wgpu::BindGroup,
-    /// `o` and `fc2` are the two `n == hidden` GEMMs, and those are the only ones
-    /// `gemm_wave_bm` ever re-tiles. A bind group is *exclusive* to the pipeline it
-    /// was built from (wgpu rejects a mismatch with "Exclusive pipelines don't
-    /// match"), so the 64x128 instantiation needs its own copies — which exist only
-    /// when `GEMM_WAVETILE` compiled that pipeline.
-    pub(crate) o_m64: Option<wgpu::BindGroup>,
     pub(crate) ln2: wgpu::BindGroup,
     pub(crate) fc1: wgpu::BindGroup,
     pub(crate) fc2: wgpu::BindGroup,
-    pub(crate) fc2_m64: Option<wgpu::BindGroup>,
 }
 
 pub(crate) struct SharedBg {
     pub(crate) input_ln: wgpu::BindGroup,
     pub(crate) final_ln: wgpu::BindGroup,
     pub(crate) embed: wgpu::BindGroup,
-    pub(crate) rope_q: wgpu::BindGroup,
-    pub(crate) rope_k: wgpu::BindGroup,
+    pub(crate) rope_qk: wgpu::BindGroup,
     pub(crate) attn_qk: wgpu::BindGroup,
     pub(crate) attn_sm: wgpu::BindGroup,
     pub(crate) attn_pv: wgpu::BindGroup,
-    pub(crate) gelu: wgpu::BindGroup,
-    pub(crate) add: wgpu::BindGroup,
     pub(crate) proj: wgpu::BindGroup,
     pub(crate) conv: wgpu::BindGroup,
     pub(crate) conv_gemm: wgpu::BindGroup,
-    pub(crate) relu_up: wgpu::BindGroup,
     pub(crate) dense: wgpu::BindGroup,
-    pub(crate) relu_d: wgpu::BindGroup,
     pub(crate) outp: wgpu::BindGroup,
 }
 
@@ -316,7 +315,7 @@ impl GpuEngine {
     ) -> Result<Self> {
         let load_prof = std::env::var("LOAD_PROFILE").is_ok();
         let t_load = std::time::Instant::now();
-        let k = Kernels::new_with_device(selector)?;
+        let mut k = Kernels::new_with_device(selector)?;
         let t_device = t_load.elapsed();
         let cfg = model.audio_config.clone();
         let head_cfg = model.head_config.clone();
@@ -348,6 +347,11 @@ impl GpuEngine {
         // straight into the memory map, so nothing is copied on the host side.
         let uploads: std::cell::RefCell<Vec<(wgpu::Buffer, u64, &[u8])>> =
             std::cell::RefCell::new(Vec::new());
+        // `(temporary [N, K] buffer, [K, N_pad] destination, N, K)`. The temporaries
+        // are dropped as soon as the one transpose submission is queued, so steady
+        // state VRAM is unchanged by the pre-transpose.
+        type Transpose = (wgpu::Buffer, wgpu::Buffer, u32, u32);
+        let transposes: std::cell::RefCell<Vec<Transpose>> = std::cell::RefCell::new(Vec::new());
         let plan = |label: &str, name: &str, shape: &[usize]| -> Result<wgpu::Buffer> {
             let bytes = w.tensor_bytes(name, shape)?;
             check(name, bytes.len() as u64)?;
@@ -355,8 +359,25 @@ impl GpuEngine {
             uploads.borrow_mut().push((buf.clone(), 0, bytes));
             Ok(buf)
         };
+        // A linear weight, uploaded as row-major `[N, K]` and pre-transposed **on the
+        // GPU** into `[K, N_pad]` with `N_pad = (N + 3) & !3`. The GEMM reads that
+        // layout with aligned `vec4`s on both operands; see `gemm_wgsl`.
+        let plan_linear =
+            |label: &str, name: &str, shape: &[usize], n: usize, kk: usize| -> Result<wgpu::Buffer> {
+            let bytes = w.tensor_bytes(name, shape)?;
+            check(name, bytes.len() as u64)?;
+            let npad = (n + 3) & !3;
+            let dst_label = format!("{label}.T");
+            let dst_bytes = (kk * npad * 4) as u64;
+            check(&dst_label, dst_bytes)?;
+            let src = k.gpu().storage(&format!("{label}.src"), bytes.len() as u64);
+            uploads.borrow_mut().push((src.clone(), 0, bytes));
+            let dst = k.gpu().storage(&dst_label, dst_bytes);
+            transposes.borrow_mut().push((src, dst.clone(), n as u32, kk as u32));
+            Ok(dst)
+        };
         let lin = |name: &str, out: usize, inn: usize, bias: Option<&str>| -> Result<Linear> {
-            let wbuf = plan(name, name, &[out, inn])?;
+            let wbuf = plan_linear(name, name, &[out, inn], out, inn)?;
             let b = match bias {
                 Some(bn) => plan(bn, bn, &[out])?,
                 None => k.dummy_bias().clone(),
@@ -371,16 +392,20 @@ impl GpuEngine {
         let lin3 = |pfx: &str, out: usize, inn: usize| -> Result<Linear> {
             let part = out * inn * 4;
             let label = format!("{pfx}.self_attn.qkv");
-            check(&label, (3 * part) as u64)?;
-            let buf = k.gpu().storage(&label, (3 * part) as u64);
+            let n = 3 * out;
+            let npad = (n + 3) & !3;
+            check(&label, (inn * npad * 4) as u64)?;
+            let src = k.gpu().storage(&format!("{label}.src"), (3 * part) as u64);
             for (i, which) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
                 let name = format!("{pfx}.self_attn.{which}.weight");
                 let bytes = w.tensor_bytes(&name, &[out, inn])?;
                 // Three copies into one buffer at byte offsets: the host never builds
                 // the `[3*out, inn]` concatenation.
-                uploads.borrow_mut().push((buf.clone(), (i * part) as u64, bytes));
+                uploads.borrow_mut().push((src.clone(), (i * part) as u64, bytes));
             }
-            Ok(Linear { w: buf, b: k.dummy_bias().clone(), out: 3 * out, inn })
+            let dst = k.gpu().storage(&format!("{label}.T"), (inn * npad * 4) as u64);
+            transposes.borrow_mut().push((src, dst.clone(), n as u32, inn as u32));
+            Ok(Linear { w: dst, b: k.dummy_bias().clone(), out: n, inn })
         };
         let ln = |prefix: &str| -> Result<Ln> {
             let wn = format!("{prefix}.weight");
@@ -424,10 +449,14 @@ impl GpuEngine {
         }
         let final_ln = ln(&format!("{P}.layer_norm"))?;
         let proj = lin("model.proj.weight", hh, h, Some("model.proj.bias"))?;
-        let conv_w = plan(
+        // `conv.weight` is `[hh*up, hh, 3]`, i.e. already the `[N, K]` matrix the
+        // im2col layout produces; only the declared shape differs.
+        let conv_w = plan_linear(
             "model.upsampler.conv.weight",
             "model.upsampler.conv.weight",
             &[hh * up, hh, 3],
+            hh * up,
+            hh * 3,
         )?;
         let conv_b = plan(
             "model.upsampler.conv.bias",
@@ -443,6 +472,25 @@ impl GpuEngine {
         )?;
 
         k.gpu().upload_many(&uploads.borrow());
+        // One compute pass for every weight transpose, then drop the row-major
+        // temporaries: the `[K, N_pad]` buffers are all the model keeps. All the `N`
+        // values here (512, 1536, 2048, 192, 8) are multiples of 4, so `N_pad == N`
+        // and the padded buffers are exactly the size of the originals.
+        {
+            let tre = std::mem::take(&mut *transposes.borrow_mut());
+            k.begin();
+            {
+                let mut enc = k.encoder();
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    for (src, dst, n, kk) in &tre {
+                        k.transpose_2d(&mut pass, src, dst, *n, *kk);
+                    }
+                }
+                k.submit(enc);
+            }
+            drop(tre);
+        }
         let t_weights = t_load.elapsed();
         let scratch_dims: [(&str, usize); 14] = [
             ("x", MAX_SEQ * h),
@@ -508,10 +556,7 @@ impl GpuEngine {
             fc1: k.make_uniform("u_fc1"),
             fc2: k.make_uniform("u_fc2"),
             ln: k.make_uniform("u_ln"),
-            gelu: k.make_uniform("u_gelu"),
-            add: k.make_uniform("u_add"),
-            rope: k.make_uniform32("u_rope"),
-            rope_k: k.make_uniform32("u_rope_k"),
+            rope_qk: k.make_uniform32("u_rope_qk"),
             attn_qk: k.make_uniform64("u_attn_qk"),
             attn_sm: k.make_uniform("u_attn_sm"),
             attn_pv: k.make_uniform64("u_attn_pv"),
@@ -520,61 +565,47 @@ impl GpuEngine {
             conv_gemm: k.make_uniform("u_conv_gemm"),
             dense: k.make_uniform("u_dense"),
             outp: k.make_uniform("u_out"),
-            relu: k.make_uniform("u_relu"),
         };
         let dummy = k.dummy_bias().clone();
-        let gemm_p = k.pipes().gemm.clone();
-        let gemm_strided_p = k.pipes().gemm_strided.clone();
-        let gemm_n64_p = k.pipes().gemm_n64.clone();
-        // Bind groups are exclusive to their pipeline, so the 64x128 instantiation
-        // needs its own copies of the two bind groups it may run.
-        let gemm_m64_p = k.pipes().gemm_m64.clone();
         let ln_p = k.pipes().ln.clone();
-        let unary_p = k.pipes().unary.clone();
-        let rope_p = k.pipes().rope.clone();
+        let rope_p = k.pipes().rope_qk.clone();
         let col3_p = k.pipes().col3.clone();
+        let qk_p = k.pipes().gemm_strided.clone();
+        let pv_p = k.pipes().gemm_n64.clone();
+        let sm_p = k.pipes().attn_sm.clone();
         let layer_bg: Vec<LayerBg> = layers
             .iter()
             .map(|b| LayerBg {
-                o_m64: gemm_m64_p.as_ref().map(|p| {
-                    k.bind5(p, &scratch.ctx, &b.o.w, &b.o.b, &scratch.n, &unis.o)
-                }),
-                fc2_m64: gemm_m64_p.as_ref().map(|p| {
-                    k.bind5(p, &scratch.ff, &b.fc2.w, &b.fc2.b, &scratch.n, &unis.fc2)
-                }),
                 ln1: k.bind5(&ln_p, &scratch.x, &b.ln1.w, &b.ln1.b, &scratch.n, &unis.ln),
-                qkv: k.bind5(&gemm_p, &scratch.n, &b.qkv.w, &dummy, &scratch.qkv, &unis.qkv),
-                o: k.bind5(&gemm_p, &scratch.ctx, &b.o.w, &b.o.b, &scratch.n, &unis.o),
+                qkv: k.bind_linear(&scratch.n, &b.qkv.w, &dummy, &scratch.qkv, &unis.qkv),
+                // `o` adds its result onto the residual in `scratch.x` in place, which
+                // is what removes the separate `add` dispatch. Its input is `ctx`, so
+                // the read and the write never alias.
+                o: k.bind_linear(&scratch.ctx, &b.o.w, &b.o.b, &scratch.x, &unis.o),
                 ln2: k.bind5(&ln_p, &scratch.x, &b.ln2.w, &b.ln2.b, &scratch.n, &unis.ln),
-                fc1: k.bind5(&gemm_p, &scratch.n, &b.fc1.w, &b.fc1.b, &scratch.ff, &unis.fc1),
-                fc2: k.bind5(&gemm_p, &scratch.ff, &b.fc2.w, &b.fc2.b, &scratch.n, &unis.fc2),
+                fc1: k.bind_linear(&scratch.n, &b.fc1.w, &b.fc1.b, &scratch.ff, &unis.fc1),
+                fc2: k.bind_linear(&scratch.ff, &b.fc2.w, &b.fc2.b, &scratch.x, &unis.fc2),
             })
             .collect();
         let shared_bg = SharedBg {
             input_ln: k.bind5(&ln_p, &scratch.res, &input_ln.w, &input_ln.b, &scratch.x, &unis.ln),
             final_ln: k.bind5(&ln_p, &scratch.x, &final_ln.w, &final_ln.b, &scratch.n, &unis.ln),
-            embed: k.bind5(&gemm_p, &scratch.stacked, &embed.w, &embed.b, &scratch.x, &unis.embed),
-            rope_q: k.bind4(&rope_p, &scratch.qkv, &scratch.cos, &scratch.sin, &unis.rope),
-            rope_k: k.bind4(&rope_p, &scratch.qkv, &scratch.cos, &scratch.sin, &unis.rope_k),
-            attn_qk: k.bind5(&gemm_strided_p, &scratch.qkv, &scratch.qkv, &dummy, &scratch.scores, &unis.attn_qk),
-            attn_sm: k.bind2(&k.pipes().attn_sm.clone(), &scratch.scores, &unis.attn_sm),
-            attn_pv: k.bind5(&gemm_n64_p, &scratch.scores, &scratch.qkv, &dummy, &scratch.ctx, &unis.attn_pv),
-            gelu: k.bind2(&unary_p, &scratch.ff, &unis.gelu),
-            add: k.bind_add(&scratch.x, &scratch.n, &unis.add),
-            proj: k.bind5(&gemm_p, &scratch.n, &proj.w, &proj.b, &scratch.proj, &unis.proj),
+            embed: k.bind_linear(&scratch.stacked, &embed.w, &embed.b, &scratch.x, &unis.embed),
+            rope_qk: k.bind4(&rope_p, &scratch.qkv, &scratch.cos, &scratch.sin, &unis.rope_qk),
+            attn_qk: k.bind5(&qk_p, &scratch.qkv, &scratch.qkv, &dummy, &scratch.scores, &unis.attn_qk),
+            attn_sm: k.bind2(&sm_p, &scratch.scores, &unis.attn_sm),
+            attn_pv: k.bind5(&pv_p, &scratch.scores, &scratch.qkv, &dummy, &scratch.ctx, &unis.attn_pv),
+            proj: k.bind_linear(&scratch.n, &proj.w, &proj.b, &scratch.proj, &unis.proj),
             conv: k.bind3(&col3_p, &scratch.proj, &scratch.conv_col, &unis.conv),
-            conv_gemm: k.bind5(
-                &gemm_p,
+            conv_gemm: k.bind_linear(
                 &scratch.conv_col,
                 &conv_w,
                 &conv_b,
                 &scratch.up,
                 &unis.conv_gemm,
             ),
-            relu_up: k.bind2(&unary_p, &scratch.up, &unis.relu),
-            dense: k.bind5(&gemm_p, &scratch.up, &dense.w, &dense.b, &scratch.proj, &unis.dense),
-            relu_d: k.bind2(&unary_p, &scratch.proj, &unis.relu),
-            outp: k.bind5(&gemm_p, &scratch.proj, &out.w, &out.b, &scratch.logits, &unis.outp),
+            dense: k.bind_linear(&scratch.up, &dense.w, &dense.b, &scratch.proj, &unis.dense),
+            outp: k.bind_linear(&scratch.proj, &out.w, &out.b, &scratch.logits, &unis.outp),
         };
 
         // big enough for the largest per-window window *and* a stacked mel chunk
@@ -621,6 +652,22 @@ impl GpuEngine {
 
     pub fn hidden_size(&self) -> usize {
         self.cfg.hidden_size
+    }
+
+    /// The linear GEMM tiers this adapter compiled, widest first. The probes print
+    /// it, and `GEMM_EPI_CHECK` iterates it so it only tests tiers that exist here.
+    pub fn linear_tiles(&self) -> &[GemmTile] {
+        self.k.linear_tiles()
+    }
+
+    /// The subgroup width class `ln` and `attn_sm` were generated for.
+    pub fn subgroup_mode(&self) -> SubgroupMode {
+        self.k.subgroup_mode()
+    }
+
+    /// Rows one `attn_sm` workgroup covers for that mode.
+    pub fn attn_sm_rows(&self) -> u32 {
+        attn_sm_rows_per_wg(self.k.subgroup_mode())
     }
 
     // ---- embedder ----------------------------------------------------------
@@ -731,7 +778,6 @@ impl GpuEngine {
     /// `stacked [groups, sub*mels] -> x [groups, hidden]`, one submit, then the
     /// encoder output is copied into the persistent readback staging buffer.
     fn run_embed(&mut self, stacked: &[f32], groups: usize) -> Result<()> {
-        let tiles = self.k.tiles();
         let h = self.embed.out;
         let inn = self.embed.inn;
         self.k.begin();
@@ -741,13 +787,7 @@ impl GpuEngine {
         self.k.write_uniform(&self.unis.embed, groups as u32, h as u32, inn as u32, 0);
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.k.pipes().gemm);
-            pass.set_bind_group(0, &self.shared_bg.embed, &[]);
-            pass.dispatch_workgroups(
-                (h as u32).div_ceil(tiles.linear_bn),
-                (groups as u32).div_ceil(tiles.linear_bm),
-                1,
-            );
+            self.k.linear(&mut pass, &self.shared_bg.embed, groups as u32, h as u32, GemmEpilogue::Plain);
         }
         enc.copy_buffer_to_buffer(
             &self.scratch.x,
@@ -759,7 +799,6 @@ impl GpuEngine {
         self.k.submit(enc);
         Ok(())
     }
-
     // ---- tower / head ------------------------------------------------------
 
     /// Encoder over already-stacked embeddings `[groups, hidden]`.
@@ -838,28 +877,11 @@ impl GpuEngine {
         self.k.write_uniform(&self.unis.fc1, seq_u, inter, h_u, 1);
         self.k.write_uniform(&self.unis.fc2, seq_u, h_u, inter, 1);
         self.k.write_uniform(&self.unis.ln, h_u, 1e-5f32.to_bits(), 0, 0);
-        self.k.write_uniform(&self.unis.gelu, seq_u * inter, 0, 0, 0);
-        self.k.write_uniform(&self.unis.add, seq_u * h_u, 0, 0, 0);
-        self.k.write_uniform6(&self.unis.rope, seq_u, nh, hd, 0, 3 * h_u);
-        self.k.write_uniform6(&self.unis.rope_k, seq_u, nh, hd, h_u, 3 * h_u);
-
-        let gx = h_u.div_ceil(tiles.linear_bn);
-        let gx_qkv = (3 * h_u).div_ceil(tiles.linear_bn);
-        let gy = seq_u.div_ceil(tiles.linear_bm);
-        let gx_fc1 = inter.div_ceil(tiles.linear_bn);
-        let gx_fc2 = h_u.div_ceil(tiles.linear_bn);
-        // `o` and `fc2` both have `n == hidden == 512`, the one shape whose tile count
-        // is *not* already a multiple of the resident slots the streaming modes reach.
-        // `gemm_wave_bm` returns a row tile that only exists as a pipeline when
-        // `GEMM_WAVETILE` compiled the 64-row instantiation; otherwise the shared
-        // 128-row pipeline runs everything.
-        let gy_row = seq_u.div_ceil(tiles.linear_bm);
-        let use_m64 = self.k.pipes().gemm_m64.is_some()
-            && tiles.linear_bm == GEMM_BM
-            && gemm_wave_bm(seq_u, h_u) == 64;
-        let gy_m64 = seq_u.div_ceil(64);
-        let _ = gy_row;
-        let rope_g = (seq_u * nh * (hd / 2)).div_ceil(64);
+        // One RoPE dispatch for both Q and K (`hidden` is the K block's column
+        // offset, `3*hidden` the packed row stride).
+        self.k.write_uniform8(&self.unis.rope_qk, [seq_u, nh, hd, h_u, 3 * h_u, 0, 0, 0]);
+        let rope_g = Kernels::rope_qk_grid(seq_u, nh, hd);
+        let sm_g = self.k.attn_softmax_grid(seq_u * nh);
         let (qk, pv) = attn_gemms(seq_u, nh, hd, h_u, tiles);
         self.k.write_uniform_g16(&self.unis.attn_qk, &qk);
         self.k.write_uniform_g16(&self.unis.attn_pv, &pv);
@@ -871,98 +893,43 @@ impl GpuEngine {
             (1.0 / (hd as f32).sqrt()).to_bits(),
         );
 
-        let ln_p = self.k.pipes().ln.clone();
-        let gemm_p = self.k.pipes().gemm.clone();
-        let gemm_m64_p = self.k.pipes().gemm_m64.clone();
-        let qk_p = self.k.pipes().gemm_strided.clone();
-        let pv_p = self.k.pipes().gemm_n64.clone();
-        let sm_p = self.k.pipes().attn_sm.clone();
-        let rope_p = self.k.pipes().rope.clone();
-        let add_p = self.k.pipes().add.clone();
-        let unary_p = self.k.pipes().unary.clone();
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("tower"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&ln_p);
-            pass.set_bind_group(0, &self.shared_bg.input_ln, &[]);
-            pass.dispatch_workgroups(seq_u, 1, 1);
+            self.k.ln_rows(&mut pass, &self.shared_bg.input_ln, seq_u);
             for i in 0..self.layers.len() {
                 let b = &self.layer_bg[i];
-                // The 64-row instantiation exists only under `GEMM_WAVETILE`; pairing
-                // its bind group with its pipeline here keeps the two impossible to
-                // mismatch.
-                let o_m64 = if use_m64 { b.o_m64.as_ref() } else { None };
-                let fc2_m64 = if use_m64 { b.fc2_m64.as_ref() } else { None };
-                pass.set_pipeline(&ln_p);
-                pass.set_bind_group(0, &b.ln1, &[]);
-                pass.dispatch_workgroups(seq_u, 1, 1);
-                pass.set_pipeline(&gemm_p);
-                pass.set_bind_group(0, &b.qkv, &[]);
-                pass.dispatch_workgroups(gx_qkv, gy, 1);
-                // RoPE over the Q and K column blocks of the packed QKV buffer. The
-                // two prebuilt bind groups differ only in `unis.rope*`'s column
-                // offset; building them per layer is 62 bind groups per window.
-                pass.set_pipeline(&rope_p);
-                pass.set_bind_group(0, &self.shared_bg.rope_q, &[]);
+                self.k.ln_rows(&mut pass, &b.ln1, seq_u);
+                self.k.linear(&mut pass, &b.qkv, seq_u, 3 * h_u, GemmEpilogue::Plain);
+                // One dispatch rotates the Q and K column blocks; V is untouched.
+                pass.set_pipeline(&self.k.pipes().rope_qk);
+                pass.set_bind_group(0, &self.shared_bg.rope_qk, &[]);
                 pass.dispatch_workgroups(rope_g, 1, 1);
-                pass.set_bind_group(0, &self.shared_bg.rope_k, &[]);
-                pass.dispatch_workgroups(rope_g, 1, 1);
-                pass.set_pipeline(&qk_p);
+                pass.set_pipeline(&self.k.pipes().gemm_strided);
                 pass.set_bind_group(0, &self.shared_bg.attn_qk, &[]);
                 pass.dispatch_workgroups(qk.gx, qk.gy, qk.gz);
-                pass.set_pipeline(&sm_p);
+                pass.set_pipeline(&self.k.pipes().attn_sm);
                 pass.set_bind_group(0, &self.shared_bg.attn_sm, &[]);
-                pass.dispatch_workgroups((seq_u * nh).div_ceil(8), 1, 1);
-                pass.set_pipeline(&pv_p);
+                pass.dispatch_workgroups(sm_g, 1, 1);
+                pass.set_pipeline(&self.k.pipes().gemm_n64);
                 pass.set_bind_group(0, &self.shared_bg.attn_pv, &[]);
                 pass.dispatch_workgroups(pv.gx, pv.gy, pv.gz);
-                if let Some((bg, pipe)) = o_m64.zip(gemm_m64_p.as_ref()) {
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, bg, &[]);
-                    pass.dispatch_workgroups(gx, gy_m64, 1);
-                } else {
-                    pass.set_pipeline(&gemm_p);
-                    pass.set_bind_group(0, &b.o, &[]);
-                    pass.dispatch_workgroups(gx, gy, 1);
-                }
-                pass.set_pipeline(&add_p);
-                pass.set_bind_group(0, &self.shared_bg.add, &[]);
-                pass.dispatch_workgroups((seq_u * h_u).div_ceil(256), 1, 1);
-
-                pass.set_pipeline(&ln_p);
-                pass.set_bind_group(0, &b.ln2, &[]);
-                pass.dispatch_workgroups(seq_u, 1, 1);
-                pass.set_pipeline(&gemm_p);
-                pass.set_bind_group(0, &b.fc1, &[]);
-                pass.dispatch_workgroups(gx_fc1, gy, 1);
-                pass.set_pipeline(&unary_p);
-                pass.set_bind_group(0, &self.shared_bg.gelu, &[]);
-                pass.dispatch_workgroups((seq_u * inter).div_ceil(256), 1, 1);
-                if let Some((bg, pipe)) = fc2_m64.zip(gemm_m64_p.as_ref()) {
-                    pass.set_pipeline(pipe);
-                    pass.set_bind_group(0, bg, &[]);
-                    pass.dispatch_workgroups(gx_fc2, gy_m64, 1);
-                } else {
-                    pass.set_pipeline(&gemm_p);
-                    pass.set_bind_group(0, &b.fc2, &[]);
-                    pass.dispatch_workgroups(gx_fc2, gy, 1);
-                }
-                pass.set_pipeline(&add_p);
-                pass.set_bind_group(0, &self.shared_bg.add, &[]);
-                pass.dispatch_workgroups((seq_u * h_u).div_ceil(256), 1, 1);
+                // `o` and `fc2` fold the residual in-place: no `add` dispatch and no
+                // extra round trip through global memory.
+                self.k.linear(&mut pass, &b.o, seq_u, h_u, GemmEpilogue::ResidualAdd);
+                self.k.ln_rows(&mut pass, &b.ln2, seq_u);
+                self.k.linear(&mut pass, &b.fc1, seq_u, inter, GemmEpilogue::Gelu);
+                self.k.linear(&mut pass, &b.fc2, seq_u, h_u, GemmEpilogue::ResidualAdd);
             }
-            pass.set_pipeline(&ln_p);
-            pass.set_bind_group(0, &self.shared_bg.final_ln, &[]);
-            pass.dispatch_workgroups(seq_u, 1, 1);
+            self.k.ln_rows(&mut pass, &self.shared_bg.final_ln, seq_u);
         }
         if std::env::var("GPU_PROFILE").is_ok() {
             eprintln!("recorded tower seq={seq} valid={valid}");
         }
         Ok(())
     }
-
     /// Full head: encoder frames -> `(frames * up, num_speakers)` logits.
     pub fn head_forward(&mut self, encoder_out: &[f32], frames: usize) -> Result<Vec<f32>> {
         let (up, ns) = (self.sub, self.head_cfg.num_speakers);
@@ -1008,46 +975,31 @@ impl GpuEngine {
         }
         let fu = frames as u32;
         let up_n = fu * up as u32;
-        let tiles = self.k.tiles();
         self.k.write_uniform(&self.unis.proj, fu, hh as u32, h as u32, 1);
         // `col3` only reads `frames`/`hh`; the padded constants are written as zero so
         // the prebuilt `shared_bg.conv` needs no per-call uniform rewrite.
         self.k.write_uniform(&self.unis.conv, fu, hh as u32, 0, 0);
-        self.k.write_uniform(&self.unis.relu, up_n * hh as u32, 1, 0, 0);
         self.k.write_uniform(&self.unis.dense, up_n, hh as u32, hh as u32, 1);
         self.k.write_uniform(&self.unis.outp, up_n, ns as u32, hh as u32, 1);
         self.k.write_uniform(&self.unis.conv_gemm, fu, (hh * up) as u32, (hh * 3) as u32, 1);
-
-        let gemm_p = self.k.pipes().gemm.clone();
-        let unary_p = self.k.pipes().unary.clone();
-        let col3_p = self.k.pipes().col3.clone();
-        let gy = fu.div_ceil(tiles.linear_bm);
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("head"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&gemm_p);
-            pass.set_bind_group(0, &self.shared_bg.proj, &[]);
-            pass.dispatch_workgroups((hh as u32).div_ceil(tiles.linear_bn), gy, 1);
-            pass.set_pipeline(&col3_p);
+            self.k.linear(&mut pass, &self.shared_bg.proj, fu, hh as u32, GemmEpilogue::Plain);
+            pass.set_pipeline(&self.k.pipes().col3);
             pass.set_bind_group(0, &self.shared_bg.conv, &[]);
             pass.dispatch_workgroups((fu * hh as u32 * 3).div_ceil(256), 1, 1);
-            pass.set_pipeline(&gemm_p);
-            pass.set_bind_group(0, &self.shared_bg.conv_gemm, &[]);
-            pass.dispatch_workgroups(((hh * up) as u32).div_ceil(tiles.linear_bn), gy, 1);
-            pass.set_pipeline(&unary_p);
-            pass.set_bind_group(0, &self.shared_bg.relu_up, &[]);
-            pass.dispatch_workgroups((up_n * hh as u32).div_ceil(256), 1, 1);
-            pass.set_pipeline(&gemm_p);
-            pass.set_bind_group(0, &self.shared_bg.dense, &[]);
-            pass.dispatch_workgroups((hh as u32).div_ceil(tiles.linear_bn), up_n.div_ceil(tiles.linear_bm), 1);
-            pass.set_pipeline(&unary_p);
-            pass.set_bind_group(0, &self.shared_bg.relu_d, &[]);
-            pass.dispatch_workgroups((up_n * hh as u32).div_ceil(256), 1, 1);
-            pass.set_pipeline(&gemm_p);
-            pass.set_bind_group(0, &self.shared_bg.outp, &[]);
-            pass.dispatch_workgroups((ns as u32).div_ceil(tiles.linear_bn), up_n.div_ceil(tiles.linear_bm), 1);
+            self.k.linear(
+                &mut pass,
+                &self.shared_bg.conv_gemm,
+                fu,
+                (hh * up) as u32,
+                GemmEpilogue::Relu,
+            );
+            self.k.linear(&mut pass, &self.shared_bg.dense, up_n, hh as u32, GemmEpilogue::Relu);
+            self.k.linear(&mut pass, &self.shared_bg.outp, up_n, ns as u32, GemmEpilogue::Plain);
         }
         Ok(())
     }
@@ -1076,27 +1028,32 @@ fn pack_mel_rows(
     }
 }
 
+/// Shared plumbing for every GPU test in this crate.
+///
+/// There is exactly **one** device lock: `cargo test` runs test functions on
+/// separate threads, and two Vulkan devices opened at the same time on this box
+/// either fail device creation or wedge the driver. Every test that opens a device
+/// — here and in `kernels` — takes [`lock`] first.
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod testutil {
+    use super::device::DeviceSelector;
     use std::path::PathBuf;
-    use std::sync::Mutex;
+    use std::sync::{Mutex, MutexGuard};
 
-    /// One process-wide device lock.
-    ///
-    /// `cargo test` runs test functions on separate threads, and two Vulkan devices
-    /// opened at the same time on this box either fail device creation or wedge the
-    /// driver, so every GPU test takes this first.
     static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn model_dir() -> PathBuf {
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn model_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("models")
             .join("Nemotron-3-Diarization")
     }
 
     /// On Windows the selector is pinned to Vulkan: DX12 hangs on this machine.
-    fn test_selector() -> DeviceSelector {
+    pub(crate) fn test_selector() -> DeviceSelector {
         #[cfg(windows)]
         {
             DeviceSelector::parse("vulkan").expect("vulkan selector")
@@ -1106,18 +1063,24 @@ mod tests {
             DeviceSelector::Auto
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil;
+    use super::*;
 
     #[test]
     fn embed_mel_batch_is_bit_identical_to_per_chunk_embed() {
-        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = model_dir();
+        let _guard = testutil::lock();
+        let dir = testutil::model_dir();
         if !dir.join("model.safetensors").exists() {
             eprintln!("skipping: no checkpoint at {}", dir.display());
             return;
         }
         let (cfg, _proc) = crate::config::load_configs(&dir).expect("configs");
         let w = Weights::load(&dir).expect("weights");
-        let mut g = GpuEngine::load_with_device(&cfg, &w, &test_selector()).expect("gpu engine");
+        let mut g = GpuEngine::load_with_device(&cfg, &w, &testutil::test_selector()).expect("gpu engine");
         let mels = cfg.audio_config.num_mel_bins;
 
         // Group counts: 39, 76, 13, 120 (one packed batch, all with zero padding past

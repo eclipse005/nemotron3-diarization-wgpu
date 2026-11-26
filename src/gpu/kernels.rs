@@ -4,24 +4,24 @@
 //! uniform slots from a per-encoder ring so several dispatches can share one command
 //! buffer without stomping each other's uniforms.
 //!
-//! The GEMM tile shapes are **not** compile-time constants here: `Pipes::new` asks
-//! [`super::gemm_wgsl::select_linear_gemm_config`] / `select_strided_gemm_config` for
-//! the largest tile the adapter's workgroup-storage limit can hold, and publishes the
-//! result as [`GemmTiles`]. Every dispatch grid in this crate reads its row/column
-//! tile from there, because a grid that disagrees with the instantiation it runs
-//! computes only part of every output tile and still returns plausible numbers.
+//! The GEMM tile shapes are **not** compile-time constants here. The linear layers
+//! ask [`super::gemm_wgsl::select_linear_tiles`] which tiers the adapter's
+//! workgroup-storage limit can hold and publish the result as [`Pipes::linear_tiles`];
+//! every dispatch grid divides by the tile it is about to run, because a grid that
+//! disagrees with the instantiation computes only part of every output tile and still
+//! returns plausible numbers. The strided attention pair keeps its own selection.
 
-use super::device::{DeviceSelector, Gpu};
+use super::device::{DeviceSelector, Gpu, SubgroupMode};
 use super::gemm_wgsl::{
-    gemm_wgsl_cfg, select_linear_gemm_config, select_strided_gemm_config, LinearGemmConfig,
+    gemm_tile_override, gemm_wgsl_cfg, linear_gemm_wgsl, pick_linear_tile, select_linear_tiles,
+    select_strided_gemm_config, GemmEpilogue, GemmTile, LinearGemmConfig,
 };
+use super::row_ops_wgsl::{attn_sm_rows_per_wg, attn_sm_wgsl, ln_wgsl};
 use crate::error::Result;
 
-const LN_WGSL: &str = include_str!("shaders/ln.wgsl");
-const UNARY_WGSL: &str = include_str!("shaders/unary.wgsl");
-const ADD_WGSL: &str = include_str!("shaders/add.wgsl");
-const ROPE_WGSL: &str = include_str!("shaders/rope.wgsl");
-const ATTN_SM_WGSL: &str = include_str!("shaders/attn_sm.wgsl");
+const ROPE_QK_WGSL: &str = include_str!("shaders/rope_qk.wgsl");
+/// GPU-side `[N, K] -> [K, N_pad]` weight pre-transpose, run once per weight at load.
+const TRANSPOSE_WGSL: &str = include_str!("shaders/transpose.wgsl");
 /// im2col for the head's kernel-3 sub-pixel conv: `A[t, ic*3 + j] = X[t-1+j, ic]`,
 /// laid out to match `conv.weight` stored as `[hh*up, hh, 3]` so the conv becomes a
 /// plain `[frames, hh*3, hh*up]` GEMM. The naive per-output-channel kernel this
@@ -85,15 +85,12 @@ pub struct StridedGemm {
     pub gz: u32,
 }
 
-/// The output tiles the compiled pipelines actually use.
+/// The output tiles the compiled **attention** pipelines actually use.
 ///
-/// Every grid divides by these values, never by the `GEMM_BM` / `GEMM_BN` constants:
-/// the constants describe the tuned default, while a 16 KiB adapter gets a different
-/// instantiation of the same kernel.
+/// Every QK/PV grid divides by these values. The linear layers do not: they divide
+/// by the [`GemmTile`] they pick per dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GemmTiles {
-    pub linear_bm: u32,
-    pub linear_bn: u32,
     pub qk_bm: u32,
     pub qk_bn: u32,
     pub pv_bm: u32,
@@ -101,10 +98,8 @@ pub struct GemmTiles {
 }
 
 impl GemmTiles {
-    fn from_configs(lin: &LinearGemmConfig, qk: &LinearGemmConfig, pv: &LinearGemmConfig) -> Self {
+    fn from_configs(qk: &LinearGemmConfig, pv: &LinearGemmConfig) -> Self {
         Self {
-            linear_bm: lin.bm as u32,
-            linear_bn: lin.bn as u32,
             qk_bm: qk.bm as u32,
             qk_bn: qk.bn as u32,
             pv_bm: pv.bm as u32,
@@ -121,78 +116,156 @@ impl GemmTiles {
     }
 }
 
+/// The explicit bind group layout every linear GEMM pipeline shares.
+///
+/// One layout for all `(tile, epilogue)` pairs means one bind group per layer GEMM,
+/// and the dispatch can switch between `128x64`, `64x64` and `64x64k16` — and between
+/// epilogues — with no bind-group churn at all. With auto layouts, wgpu would hand
+/// each pipeline its own layout object and every switch would need a duplicate bind
+/// group.
+fn linear_layout(gpu: &Gpu) -> wgpu::BindGroupLayout {
+    let read = |binding: u32| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("linear_gemm"),
+        entries: &[
+            read(0),
+            read(1),
+            read(2),
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: wgpu::BufferSize::new(16),
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
 pub struct Pipes {
-    pub gemm: wgpu::ComputePipeline,
-    /// The 64-row-row-tile instantiation, see `gemm_wave_bm`. Compiled only when
-    /// `GEMM_WAVETILE` asks for it *and* the adapter can hold its shared tile.
-    pub gemm_m64: Option<wgpu::ComputePipeline>,
+    /// `[tile.index()][epilogue.index()]`, `None` for the tiers this adapter cannot
+    /// hold. Every entry shares [`Pipes::linear_layout`].
+    gemm: [[Option<wgpu::ComputePipeline>; 4]; 3],
+    /// Tiers that were compiled, widest first. `pick_linear_tile` only ever chooses
+    /// from this list.
+    pub linear_tiles: Vec<GemmTile>,
+    /// The one explicit label every linear GEMM pipeline shares. Kept here rather
+    /// than read back off a pipeline, so `bind_linear` works on an adapter that
+    /// compiled only some of the tiers.
+    pub linear_layout: wgpu::BindGroupLayout,
     /// PV: the strided kernel at `head_dim` columns.
     pub gemm_n64: wgpu::ComputePipeline,
     /// QK^T: the strided kernel at `seq` columns.
     pub gemm_strided: wgpu::ComputePipeline,
     pub ln: wgpu::ComputePipeline,
-    pub unary: wgpu::ComputePipeline,
-    pub add: wgpu::ComputePipeline,
-    pub rope: wgpu::ComputePipeline,
+    pub rope_qk: wgpu::ComputePipeline,
     pub attn_sm: wgpu::ComputePipeline,
+    pub transpose: wgpu::ComputePipeline,
     pub col3: wgpu::ComputePipeline,
     pub tiles: GemmTiles,
+    /// The subgroup width class the two row kernels were generated for.
+    pub subgroup_mode: SubgroupMode,
+    /// Rows one `attn_sm` workgroup covers for that mode.
+    pub attn_sm_rows: u32,
 }
 
 impl Pipes {
     fn new(gpu: &Gpu) -> Result<Self> {
         let max_wg = gpu.limits.max_compute_workgroup_storage_size;
-        let want_bm64 = std::env::var("GEMM_BM").ok().as_deref() == Some("64");
-        let want_bk = std::env::var("GEMM_BK").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let want_dbuf = std::env::var_os("GEMM_DB").is_some();
         let bk_strided = std::env::var("GEMM_BK_STRIDED")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(16);
-        let want_dbuf = std::env::var_os("GEMM_DB").is_some();
-        let want_padcoal = std::env::var_os("GEMM_NOPADCOAL").is_none();
 
-        // Linear layers. `GEMM_BM=64` re-tiles the shared pipeline itself; otherwise
-        // the tuned 128-row tile is kept and the 64-row one becomes a second
-        // pipeline `gemm_wave_bm` can pick per dispatch.
-        let lin = select_linear_gemm_config(max_wg, want_bm64, want_bk, want_dbuf, want_padcoal);
-        let lin_src = gemm_wgsl_cfg(&lin, false);
-        let wide = select_linear_gemm_config(max_wg, true, want_bk, want_dbuf, want_padcoal);
-        let want_m64 = std::env::var_os("GEMM_WAVETILE").is_some()
-            && !want_bm64
-            && wide.shared_bytes() <= max_wg as usize;
-        let gemm_m64 = if want_m64 {
-            let src = gemm_wgsl_cfg(&wide, false);
-            Some(gpu.pipeline_no_zero("gemm_m64", &src, "gemm")?)
-        } else {
-            None
-        };
+        // ---- linear layers: the fused `vec4` family
+        let (linear_tiles, note) = select_linear_tiles(max_wg, gemm_tile_override());
+        if let Some(note) = note {
+            eprintln!("{note}");
+        }
+        let layout = linear_layout(gpu);
+        let pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("linear_gemm"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let mut gemm: [[Option<wgpu::ComputePipeline>; 4]; 3] =
+            [[None, None, None, None], [None, None, None, None], [None, None, None, None]];
+        for tile in &linear_tiles {
+            for ep in GemmEpilogue::ALL {
+                let src = linear_gemm_wgsl(*tile, ep);
+                let pipe = gpu.pipeline_layout_no_zero(
+                    &format!("gemm_{}_{}", tile.label(), ep.label()),
+                    &src,
+                    "gemm",
+                    &pl,
+                )?;
+                gemm[tile.index()][ep.index()] = Some(pipe);
+            }
+        }
 
-        // Attention. QK is 128x128 and PV 128x64 on a desktop adapter; both shrink on
-        // a 16 KiB one. `dbuf` is dropped before any tile shape is.
+        // ---- attention GEMMs (unchanged strided kernels; Stage 3 replaces them)
         let qk = select_strided_gemm_config(max_wg, 8, 8, bk_strided, want_dbuf);
         let pv = select_strided_gemm_config(max_wg, 8, 4, bk_strided, want_dbuf);
         let qk_src = gemm_wgsl_cfg(&qk, true);
         if std::env::var_os("DUMP_STRIDED").is_some() {
             eprintln!("===== gemm_strided =====\n{qk_src}");
         }
-        let tiles = GemmTiles::from_configs(&lin, &qk, &pv);
+        let tiles = GemmTiles::from_configs(&qk, &pv);
+
+        // ---- row kernels, generated for this adapter's subgroup width
+        let mode = gpu.subgroup_mode();
+        let ln = gpu.pipeline("ln", &ln_wgsl(mode), "ln")?;
+        let attn_sm = gpu.pipeline("attn_sm", &attn_sm_wgsl(mode), "softmax_rows")?;
 
         Ok(Self {
-            // The GEMM staging lane map is asserted to tile the whole shared tile and
-            // writes it before the first read, so the spec-mandated zero-fill of
-            // workgroup memory is dead work for these four pipelines only.
-            gemm: gpu.pipeline_no_zero("gemm", &lin_src, "gemm")?,
-            gemm_m64,
+            // The GEMM staging lane maps are asserted to write every shared slot
+            // before the first read, so the spec-mandated zero-fill of workgroup
+            // memory is dead work for these pipelines only.
+            gemm,
+            linear_tiles,
+            linear_layout: layout,
             gemm_n64: gpu.pipeline_no_zero("gemm_n64", &gemm_wgsl_cfg(&pv, true), "gemm")?,
             gemm_strided: gpu.pipeline_no_zero("gemm_strided", &qk_src, "gemm")?,
-            ln: gpu.pipeline("ln", LN_WGSL, "ln")?,
-            unary: gpu.pipeline("unary", UNARY_WGSL, "unary")?,
-            add: gpu.pipeline("add", ADD_WGSL, "add")?,
-            rope: gpu.pipeline("rope", ROPE_WGSL, "rope")?,
-            attn_sm: gpu.pipeline("attn_sm", ATTN_SM_WGSL, "softmax_rows")?,
+            ln,
+            rope_qk: gpu.pipeline("rope_qk", ROPE_QK_WGSL, "rope_qk")?,
+            attn_sm,
+            transpose: gpu.pipeline("transpose_2d", TRANSPOSE_WGSL, "transpose_2d")?,
             col3: gpu.pipeline("col3", COL3_WGSL, "col3")?,
             tiles,
+            subgroup_mode: mode,
+            attn_sm_rows: attn_sm_rows_per_wg(mode),
         })
+    }
+
+    /// The pipeline for one `(tile, epilogue)` pair. Panics only on a programming
+    /// error: every tile the selector can return has been compiled.
+    pub fn gemm_pipe(&self, tile: GemmTile, ep: GemmEpilogue) -> &wgpu::ComputePipeline {
+        self.gemm[tile.index()][ep.index()]
+            .as_ref()
+            .unwrap_or_else(|| panic!("no {} GEMM pipeline was compiled", tile.label()))
     }
 }
 
@@ -233,16 +306,71 @@ impl Kernels {
         &self.dummy_bias
     }
 
-    /// The tiles the compiled pipelines use; every grid divides by these.
+    /// The attention tiles the compiled pipelines use; every QK/PV grid divides by
+    /// these.
     pub fn tiles(&self) -> GemmTiles {
         self.pipes.tiles
+    }
+
+    /// The linear tiers this adapter can run, widest first.
+    pub fn linear_tiles(&self) -> &[GemmTile] {
+        &self.pipes.linear_tiles
+    }
+
+    /// The tile one `[m, n]` linear dispatch will use.
+    pub fn linear_tile(&self, m: u32, n: u32) -> GemmTile {
+        pick_linear_tile(m, n, &self.pipes.linear_tiles)
+    }
+
+    /// `(gx, gy)` of one linear dispatch: `ceil(n / BN)` by `ceil(m / BM)`.
+    pub fn linear_grid(&self, m: u32, n: u32) -> (u32, u32) {
+        let t = self.linear_tile(m, n);
+        (n.div_ceil(t.bn()), m.div_ceil(t.bm()))
+    }
+
+    /// Record one fused linear GEMM: `C = ep(A @ W_T + bias)`.
+    ///
+    /// `bg` must have been built by [`Kernels::bind_linear`]; the tile and epilogue
+    /// are chosen here, so the caller never has to know which instantiation runs.
+    pub fn linear(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bg: &wgpu::BindGroup,
+        m: u32,
+        n: u32,
+        ep: GemmEpilogue,
+    ) {
+        let tile = self.linear_tile(m, n);
+        self.linear_with_tile(pass, bg, m, n, ep, tile);
+    }
+
+    /// [`Kernels::linear`] with the tier forced, for the tier-by-tier probes and
+    /// tests. The bind group is the same object either way: every tier shares one
+    /// explicit bind group layout.
+    pub fn linear_with_tile(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        bg: &wgpu::BindGroup,
+        m: u32,
+        n: u32,
+        ep: GemmEpilogue,
+        tile: GemmTile,
+    ) {
+        pass.set_pipeline(self.pipes.gemm_pipe(tile, ep));
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(n.div_ceil(tile.bn()), m.div_ceil(tile.bm()), 1);
+    }
+
+    /// The subgroup width class the `ln` / `attn_sm` pipelines were generated for.
+    pub fn subgroup_mode(&self) -> SubgroupMode {
+        self.pipes.subgroup_mode
     }
 
     pub fn make_uniform(&self, label: &str) -> wgpu::Buffer {
         self.gpu.uniform(label)
     }
 
-    /// 32 bytes, for the RoPE uniform.
+    /// 32 bytes, for the RoPE uniform (and any other 8-word struct).
     pub fn make_uniform32(&self, label: &str) -> wgpu::Buffer {
         self.gpu.uniform_sized(label, 32)
     }
@@ -276,7 +404,7 @@ impl Kernels {
         self.uni_used8 = 0;
     }
 
-    /// 32-byte uniform, for the RoPE kernel's column offset + row stride.
+    /// 32-byte uniform from the per-encoder ring.
     pub fn uniform8(&mut self, v: [u32; 8]) -> wgpu::Buffer {
         if self.uni_used8 >= self.uniforms8.len() {
             let n = self.uniforms8.len();
@@ -305,19 +433,16 @@ impl Kernels {
         &self.pipes
     }
 
-    /// RoPE's uniform: sequence, heads, head_dim, the column block being rotated
-    /// and the packed buffer's row stride. Five values, so it cannot ride the
-    /// four-word `U4` path the other kernels share.
-    pub fn write_uniform6(&self, buf: &wgpu::Buffer, seq: u32, heads: u32, hd: u32, col: u32, row: u32) {
-        self.gpu
-            .queue
-            .write_buffer(buf, 0, bytemuck::cast_slice(&[seq, heads, hd, col, row, 0u32, 0u32, 0u32]));
-    }
-
     pub fn write_uniform(&self, buf: &wgpu::Buffer, a: u32, b: u32, c: u32, d: u32) {
         self.gpu
             .queue
             .write_buffer(buf, 0, bytemuck::bytes_of(&U4 { a, b, c, d }));
+    }
+
+    /// Eight-word uniform, for the single-dispatch Q+K RoPE (`seq, heads, hd,
+    /// hidden, row_stride`).
+    pub fn write_uniform8(&self, buf: &wgpu::Buffer, v: [u32; 8]) {
+        self.gpu.queue.write_buffer(buf, 0, bytemuck::cast_slice(&v));
     }
 
     /// Rewrite a 48-byte strided-GEMM uniform. Safe to call once per submit: the
@@ -360,6 +485,31 @@ impl Kernels {
         let layout = pipe.get_bind_group_layout(0);
         self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: b0.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: b1.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: b2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: b3.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: uni.as_entire_binding() },
+            ],
+        })
+    }
+
+    /// The five-binding bind group of the linear GEMM family, built against the one
+    /// explicit layout all of its pipelines share — so this single bind group drives
+    /// every tile and every epilogue.
+    pub fn bind_linear(
+        &self,
+        b0: &wgpu::Buffer,
+        b1: &wgpu::Buffer,
+        b2: &wgpu::Buffer,
+        b3: &wgpu::Buffer,
+        uni: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        let layout = &self.pipes.linear_layout;
+        self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("linear_gemm"),
             layout: &layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: b0.as_entire_binding() },
@@ -428,6 +578,15 @@ impl Kernels {
         })
     }
 
+    /// One LayerNorm row per workgroup. `cols` selects nothing here — the shader
+    /// takes its `cols == 512` fast path from the uniform — but the dispatch count is
+    /// `rows`, one workgroup each, so it is passed explicitly for clarity.
+    pub fn ln_rows(&self, pass: &mut wgpu::ComputePass<'_>, bg: &wgpu::BindGroup, rows: u32) {
+        pass.set_pipeline(&self.pipes.ln);
+        pass.set_bind_group(0, bg, &[]);
+        pass.dispatch_workgroups(rows, 1, 1);
+    }
+
     /// In-place scaled softmax over the `valid` leading columns of each
     /// `[rows, cols]` row. Columns `valid..cols` are zeroed, which is how the
     /// attention mask keeps padded keys out of the PV product.
@@ -442,28 +601,49 @@ impl Kernels {
     ) {
         let uni = self.uniform(U4 { a: rows, b: cols, c: valid, d: scale.to_bits() });
         let bg = self.bind2(&self.pipes.attn_sm, s, &uni);
+        let per_wg = self.pipes.attn_sm_rows;
         pass.set_pipeline(&self.pipes.attn_sm);
         pass.set_bind_group(0, &bg, &[]);
-        // 8 rows per workgroup, see `ATTN_SM_WGSL`
-        pass.dispatch_workgroups(rows.div_ceil(8), 1, 1);
+        pass.dispatch_workgroups(rows.div_ceil(per_wg), 1, 1);
     }
 
-    pub fn bind_add(&self, c: &wgpu::Buffer, b: &wgpu::Buffer, uni: &wgpu::Buffer) -> wgpu::BindGroup {
-        let layout = self.pipes.add.get_bind_group_layout(0);
-        self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: c.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: b.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: uni.as_entire_binding() },
-            ],
-        })
+    /// Grid of one `attn_sm` dispatch at `rows` rows.
+    pub fn attn_softmax_grid(&self, rows: u32) -> u32 {
+        rows.div_ceil(self.pipes.attn_sm_rows)
     }
 
-    /// RoPE over a whole buffer. The encoder uses the prebuilt `shared_bg.rope_*`
-    /// bind groups instead; this stays for the probes that own their own buffer.
-    pub fn rope(
+    /// Grid of one `rope_qk` dispatch: one thread per `(row, head, pair)`.
+    pub fn rope_qk_grid(seq: u32, heads: u32, hd: u32) -> u32 {
+        (seq * heads * (hd / 2)).div_ceil(64)
+    }
+
+    /// GPU-side `[n, k] -> [k, n_pad]` transpose into `dst`, with the columns
+    /// `n..n_pad` zero-filled.
+    ///
+    /// Used once per linear weight at load time and by the probes that build their
+    /// own weight matrices.
+    pub fn transpose_2d(
+        &mut self,
+        pass: &mut wgpu::ComputePass<'_>,
+        src: &wgpu::Buffer,
+        dst: &wgpu::Buffer,
+        n: u32,
+        k: u32,
+    ) {
+        let npad = (n + 3) & !3;
+        let uni = self.uniform(U4 { a: n, b: k, c: npad, d: 0 });
+        let bg = self.bind3(&self.pipes.transpose, src, dst, &uni);
+        pass.set_pipeline(&self.pipes.transpose);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(k.div_ceil(16), npad.div_ceil(16), 1);
+    }
+
+    /// Single-dispatch Q+K RoPE over a packed `[seq, 3*hidden]` buffer.
+    ///
+    /// The encoder uses the prebuilt `shared_bg.rope_qk` bind group instead; this
+    /// stays for the probes that own their own buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_qk(
         &mut self,
         pass: &mut wgpu::ComputePass<'_>,
         x: &wgpu::Buffer,
@@ -472,14 +652,14 @@ impl Kernels {
         seq: u32,
         heads: u32,
         hd: u32,
-        col: u32,
+        hidden: u32,
         row_stride: u32,
     ) {
-        let uni = self.uniform8([seq, heads, hd, col, row_stride, 0, 0, 0]);
-        let bg = self.bind4(&self.pipes.rope, x, cos, sin, &uni);
-        pass.set_pipeline(&self.pipes.rope);
+        let uni = self.uniform8([seq, heads, hd, hidden, row_stride, 0, 0, 0]);
+        let bg = self.bind4(&self.pipes.rope_qk, x, cos, sin, &uni);
+        pass.set_pipeline(&self.pipes.rope_qk);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((seq * heads * (hd / 2)).div_ceil(64), 1, 1);
+        pass.dispatch_workgroups(Self::rope_qk_grid(seq, heads, hd), 1, 1);
     }
 
     pub fn submit(&self, enc: wgpu::CommandEncoder) {
@@ -495,38 +675,416 @@ impl Kernels {
 mod tests {
     use super::*;
 
-    /// The published tiles must be the ones the selected config describes, otherwise
-    /// a grid and its pipeline disagree.
+    /// The published attention tiles must be the ones the selected config describes,
+    /// otherwise a grid and its pipeline disagree.
     #[test]
-    fn tiles_track_the_selected_configs() {
-        let lin = select_linear_gemm_config(49_152, false, 16, false, true);
+    fn attention_tiles_track_the_selected_configs() {
         let qk = select_strided_gemm_config(49_152, 8, 8, 16, false);
         let pv = select_strided_gemm_config(49_152, 8, 4, 16, false);
-        let t = GemmTiles::from_configs(&lin, &qk, &pv);
-        assert_eq!((t.linear_bm, t.linear_bn), (128, 128));
+        let t = GemmTiles::from_configs(&qk, &pv);
         assert_eq!((t.qk_bm, t.qk_bn), (128, 128));
         assert_eq!((t.pv_bm, t.pv_bn), (128, 64));
         // 380 rows, 8 heads: 3 row tiles of 128, one column tile of 128 for QK, one
-        // column tile of 32-of-64 for PV.
+        // column tile of 64 for PV.
         let (qk_g, pv_g) = t.attn(380, 8, 64);
         assert_eq!(qk_g, (3, 3, 8));
         assert_eq!(pv_g, (1, 3, 8));
-        assert_eq!(t.linear_bn, super::super::gemm_wgsl::GEMM_BN);
     }
 
-    /// On an adapter under the 16,896 B the tuned tile needs (the WebGPU floor is
-    /// 16,384 B) every grid shrinks with the tile instead of overflowing.
+    /// On an adapter under the 16,896 B the tuned attention tile needs (the WebGPU
+    /// floor is 16,384 B) every grid shrinks with the tile instead of overflowing.
     #[test]
-    fn tiles_shrink_on_a_min_spec_adapter() {
-        let lin = select_linear_gemm_config(16_000, false, 16, false, true);
+    fn attention_tiles_shrink_on_a_min_spec_adapter() {
         let qk = select_strided_gemm_config(16_000, 8, 8, 16, false);
         let pv = select_strided_gemm_config(16_000, 8, 4, 16, false);
-        let t = GemmTiles::from_configs(&lin, &qk, &pv);
-        assert_eq!((t.linear_bm, t.linear_bn), (64, 128));
+        let t = GemmTiles::from_configs(&qk, &pv);
         assert_eq!((t.qk_bm, t.qk_bn), (64, 64));
         assert_eq!((t.pv_bm, t.pv_bn), (128, 64));
         let (qk_g, pv_g) = t.attn(130, 8, 64);
         assert_eq!(qk_g, (130u32.div_ceil(64), 130u32.div_ceil(64), 8));
         assert_eq!(pv_g, (1, 130u32.div_ceil(128), 8));
+    }
+
+    /// The `rope_qk` grid is one thread per `(row, head, pair)`.
+    #[test]
+    fn rope_qk_grid_covers_every_pair() {
+        // 380 rows, 8 heads, 32 pairs per head = 97,280 threads / 64 = 1,520.
+        assert_eq!(Kernels::rope_qk_grid(380, 8, 64), 380 * 8 * 32 / 64);
+        assert_eq!(Kernels::rope_qk_grid(4, 8, 64), 4 * 8 * 32 / 64);
+    }
+}
+
+/// Kernel-level GPU tests: one device, one lock, no checkpoint needed.
+///
+/// Everything here compares a kernel against a CPU reference it can build itself, so
+/// these run on any machine with a Vulkan/Metal/DX12 adapter. The checks that need
+/// the real weights live in `bench.rs` and `gpu_check`.
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+    use crate::gpu::testutil;
+
+    fn new_kernels() -> Kernels {
+        Kernels::new_with_device(&testutil::test_selector()).expect("device")
+    }
+
+    fn val(i: usize) -> f32 {
+        ((i as f32 * 0.017).sin()) * 0.5 + ((i as f32 * 0.0031).cos())
+    }
+
+    /// Same `erf` approximation the generated `Gelu` epilogue carries.
+    fn erf_as(z: f32) -> f32 {
+        let ax = z.abs();
+        let t = 1.0 / (1.0 + 0.3275911 * ax);
+        let y = 1.0
+            - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t
+                + 0.254829592)
+                * t
+                * (-ax * ax).exp();
+        if z >= 0.0 {
+            y
+        } else {
+            -y
+        }
+    }
+
+    fn epi(ep: GemmEpilogue, acc: f32, residual: f32) -> f32 {
+        match ep {
+            GemmEpilogue::Plain => acc,
+            GemmEpilogue::Relu => acc.max(0.0),
+            GemmEpilogue::Gelu => 0.5 * acc * (1.0 + erf_as(acc * 0.7071067811865476)),
+            GemmEpilogue::ResidualAdd => residual + acc,
+        }
+    }
+
+    /// `[N, K] -> [K, N_pad]` on the GPU against the same transpose on the CPU, with
+    /// the zero padding of columns `N..N_pad` checked explicitly (the destination is
+    /// pre-filled with a sentinel, so a slot the kernel forgot to write cannot pass
+    /// as a zero).
+    #[test]
+    fn transpose_2d_matches_cpu_including_padding() {
+        let _g = testutil::lock();
+        let mut k = new_kernels();
+        for (n, kk) in [(8u32, 192u32), (13, 7), (24, 512), (100, 3), (192, 576), (512, 512)] {
+            let npad = (n + 3) & !3;
+            let src: Vec<f32> = (0..(n as usize * kk as usize)).map(val).collect();
+            let s = k.upload_new("t_src", &src);
+            let total = kk as usize * npad as usize;
+            let d = k.storage("t_dst", total);
+            k.gpu().upload_f32(&d, &vec![-7.0f32; total]);
+            let mut enc = k.encoder();
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                k.transpose_2d(&mut pass, &s, &d, n, kk);
+            }
+            k.submit(enc);
+            let got = k.gpu().readback_f32(&d, total).expect("transpose readback");
+            let mut worst = 0.0f64;
+            for r in 0..kk as usize {
+                for c in 0..npad as usize {
+                    let want = if c < n as usize { src[c * kk as usize + r] } else { 0.0 };
+                    worst = worst.max((got[r * npad as usize + c] - want).abs() as f64);
+                }
+            }
+            assert_eq!(worst, 0.0, "n={n} k={kk} npad={npad}: maxdiff {worst}");
+        }
+    }
+
+    /// LayerNorm against a CPU reference, for every subgroup mode this device can
+    /// actually execute: `Warp32` only where the subgroups really are 32 wide,
+    /// `Generic` everywhere (it reads `subgroup_size`), `None` nowhere special.
+    ///
+    /// `cols = 512` is the register-resident fast path, the others are the strided
+    /// fallback, and one row is all zeros — a silent frame, where a rounding-negative
+    /// variance used to turn the whole row into NaN.
+    #[test]
+    fn layer_norm_matches_cpu_for_every_executable_mode() {
+        let _g = testutil::lock();
+        let k = new_kernels();
+        let device = k.subgroup_mode();
+        for mode in [SubgroupMode::Warp32, SubgroupMode::Generic, SubgroupMode::None] {
+            if mode == SubgroupMode::Warp32 && device != SubgroupMode::Warp32 {
+                continue;
+            }
+            let pipe = k.gpu().pipeline("ln_test", &ln_wgsl(mode), "ln").expect("ln pipeline");
+            for cols in [512u32, 192, 100] {
+                let rows = 5u32;
+                let mut x: Vec<f32> = (0..(rows as usize * cols as usize))
+                    .map(|i| val(i + 3) * 2.0)
+                    .collect();
+                // row 1 is silent: constant, so var == 0 exactly.
+                for c in 0..cols as usize {
+                    x[cols as usize + c] = 0.25;
+                }
+                // row 2 is all zeros.
+                for c in 0..cols as usize {
+                    x[2 * cols as usize + c] = 0.0;
+                }
+                let wt: Vec<f32> = (0..cols as usize).map(|i| 1.0 + val(i + 11) * 0.1).collect();
+                let bs: Vec<f32> = (0..cols as usize).map(|i| val(i + 17) * 0.2).collect();
+                let eps = 1e-5f32;
+                let xb = k.upload_new("ln_x", &x);
+                let wb = k.upload_new("ln_w", &wt);
+                let bb = k.upload_new("ln_b", &bs);
+                let yb = k.storage("ln_y", rows as usize * cols as usize);
+                let uni = k.make_uniform("ln_u");
+                k.write_uniform(&uni, cols, eps.to_bits(), 0, 0);
+                let bg = k.bind5(&pipe, &xb, &wb, &bb, &yb, &uni);
+                let mut enc = k.encoder();
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(rows, 1, 1);
+                }
+                k.submit(enc);
+                let got = k
+                    .gpu()
+                    .readback_f32(&yb, rows as usize * cols as usize)
+                    .expect("ln readback");
+                let mut worst = 0.0f64;
+                for r in 0..rows as usize {
+                    let base = r * cols as usize;
+                    let mean = x[base..base + cols as usize].iter().sum::<f32>() / cols as f32;
+                    let var = x[base..base + cols as usize]
+                        .iter()
+                        .map(|v| (v - mean) * (v - mean))
+                        .sum::<f32>()
+                        / cols as f32;
+                    let inv = 1.0 / (var.max(0.0) + eps).sqrt();
+                    for c in 0..cols as usize {
+                        let want = (x[base + c] - mean) * inv * wt[c] + bs[c];
+                        let d = (got[base + c] - want).abs() as f64;
+                        assert!(
+                            got[base + c].is_finite(),
+                            "{mode:?} cols={cols} row={r}: non-finite output"
+                        );
+                        worst = worst.max(d);
+                    }
+                }
+                assert!(
+                    worst < 1e-3,
+                    "{mode:?} cols={cols}: maxdiff {worst} (silent row must not NaN)"
+                );
+            }
+        }
+    }
+
+    /// The softmax against a CPU reference for every executable subgroup mode, over
+    /// `valid == cols`, `valid < cols` (the masked tail must come back exactly zero)
+    /// and `valid == 0` (no NaN).
+    #[test]
+    fn attn_softmax_matches_cpu_for_every_executable_mode() {
+        let _g = testutil::lock();
+        let k = new_kernels();
+        let device = k.subgroup_mode();
+        for mode in [SubgroupMode::Warp32, SubgroupMode::Generic, SubgroupMode::None] {
+            if mode == SubgroupMode::Warp32 && device != SubgroupMode::Warp32 {
+                continue;
+            }
+            let pipe = k
+                .gpu()
+                .pipeline("sm_test", &attn_sm_wgsl(mode), "softmax_rows")
+                .expect("attn_sm pipeline");
+            let per_wg = attn_sm_rows_per_wg(mode);
+            let scale = 1.0f32 / 8.0;
+            for (cols, valid) in [(512u32, 512u32), (512, 300), (380, 380), (380, 0)] {
+                let rows = per_wg * 2 + 1;
+                let data: Vec<f32> = (0..(rows as usize * cols as usize))
+                    .map(|i| (i as f32 * 0.021).sin() * 3.0)
+                    .collect();
+                let s = k.upload_new("sm_s", &data);
+                let uni = k.make_uniform("sm_u");
+                k.write_uniform(&uni, rows, cols, valid, scale.to_bits());
+                let bg = k.bind2(&pipe, &s, &uni);
+                let mut enc = k.encoder();
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(rows.div_ceil(per_wg), 1, 1);
+                }
+                k.submit(enc);
+                let got = k
+                    .gpu()
+                    .readback_f32(&s, rows as usize * cols as usize)
+                    .expect("softmax readback");
+                let mut worst = 0.0f64;
+                for r in 0..rows as usize {
+                    let base = r * cols as usize;
+                    let mut mx = f32::NEG_INFINITY;
+                    for j in 0..valid as usize {
+                        mx = mx.max(data[base + j]);
+                    }
+                    let mut sum = 0.0f32;
+                    for j in 0..valid as usize {
+                        sum += ((data[base + j] - mx) * scale).exp();
+                    }
+                    for j in 0..cols as usize {
+                        let want = if j < valid as usize && sum > 0.0 {
+                            ((data[base + j] - mx) * scale).exp() / sum
+                        } else {
+                            0.0
+                        };
+                        assert!(got[base + j].is_finite(), "{mode:?}: non-finite at {r},{j}");
+                        worst = worst.max((got[base + j] - want).abs() as f64);
+                    }
+                }
+                assert!(
+                    worst < 1e-5,
+                    "{mode:?} rows={rows} cols={cols} valid={valid}: maxdiff {worst}"
+                );
+            }
+        }
+    }
+
+    /// Every compiled tile tier x every epilogue, against a CPU reference, on the
+    /// shapes the model launches plus the narrow ones (`n = 8`, `n = 24`, `k = 192`).
+    #[test]
+    fn every_linear_tile_and_epilogue_matches_cpu() {
+        let _g = testutil::lock();
+        let mut k = new_kernels();
+        let tiles = k.linear_tiles().to_vec();
+        assert!(!tiles.is_empty());
+        let shapes: [(u32, u32, u32); 8] = [
+            (128, 128, 512),
+            (380, 512, 512),
+            (380, 2048, 512),
+            (505, 512, 512),
+            (684, 512, 512),
+            (380, 192, 512),
+            (380, 8, 192),
+            (17, 24, 512),
+        ];
+        for (m, n, kk) in shapes {
+            let (mi, ni, ki) = (m as usize, n as usize, kk as usize);
+            let a: Vec<f32> = (0..mi * ki).map(val).collect();
+            let wrow: Vec<f32> = (0..ni * ki).map(|i| val(i + 7)).collect();
+            let bias: Vec<f32> = (0..ni).map(|i| val(i + 13) * 0.1).collect();
+            let res: Vec<f32> = (0..mi * ni).map(|i| val(i + 29) * 0.5).collect();
+            // One CPU pass, four epilogues: the accumulator dominates, so the
+            // references are effectively free next to the 96 GPU dispatches below.
+            let mut want = vec![vec![0f32; mi * ni]; GemmEpilogue::ALL.len()];
+            for i in 0..mi {
+                for j in 0..ni {
+                    let mut acc = 0.0f32;
+                    for t in 0..ki {
+                        acc += a[i * ki + t] * wrow[j * ki + t];
+                    }
+                    acc += bias[j];
+                    for ep in GemmEpilogue::ALL {
+                        want[ep.index()][i * ni + j] = epi(ep, acc, res[i * ni + j]);
+                    }
+                }
+            }
+            let ab = k.upload_new("gt_a", &a);
+            let ws = k.upload_new("gt_w", &wrow);
+            let npad = (n + 3) & !3;
+            let wd = k.storage("gt_wt", ki * npad as usize);
+            let bb = k.upload_new("gt_b", &bias);
+            let cb = k.storage("gt_c", mi * ni);
+            let mut enc = k.encoder();
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                k.transpose_2d(&mut pass, &ws, &wd, n, kk);
+            }
+            k.submit(enc);
+            let uni = k.make_uniform("gt_u");
+            k.write_uniform(&uni, m, n, kk, 1);
+            let bg = k.bind_linear(&ab, &wd, &bb, &cb, &uni);
+            for tile in &tiles {
+                for ep in GemmEpilogue::ALL {
+                    // `ResidualAdd` reads its own output, so the buffer has to hold
+                    // the residual before every run.
+                    if ep == GemmEpilogue::ResidualAdd {
+                        k.gpu().upload_f32(&cb, &res);
+                    }
+                    let mut enc = k.encoder();
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        k.linear_with_tile(&mut pass, &bg, m, n, ep, *tile);
+                    }
+                    k.submit(enc);
+                    let got = k.gpu().readback_f32(&cb, mi * ni).expect("gemm readback");
+                    let mut worst = 0.0f64;
+                    for (g, w) in got.iter().zip(&want[ep.index()]) {
+                        worst = worst.max((*g - *w).abs() as f64);
+                    }
+                    assert!(
+                        worst < 1e-3,
+                        "{} / {} at {m}x{n}x{kk}: maxdiff {worst}",
+                        tile.label(),
+                        ep.label()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The single-dispatch Q+K RoPE: Q rotated, K rotated with the same table entry,
+    /// V byte-identical.
+    #[test]
+    fn rope_qk_rotates_q_and_k_only() {
+        let _g = testutil::lock();
+        let mut k = new_kernels();
+        let (seq, nh, hd) = (17u32, 8u32, 64u32);
+        let hidden = nh * hd;
+        let rs = 3 * hidden;
+        let half = hd / 2;
+        let cos: Vec<f32> = (0..(seq * hd) as usize)
+            .map(|i| {
+                let (t, c) = (i as u32 / hd, i as u32 % hd);
+                (t as f32 * (c % half) as f32 * 0.01).cos()
+            })
+            .collect();
+        let sin: Vec<f32> = (0..(seq * hd) as usize)
+            .map(|i| {
+                let (t, c) = (i as u32 / hd, i as u32 % hd);
+                (t as f32 * (c % half) as f32 * 0.01).sin()
+            })
+            .collect();
+        let data: Vec<f32> = (0..(seq * rs) as usize)
+            .map(|i| {
+                let blk = (i as u32 % rs) / hidden;
+                (i as f32 * 0.013).sin() + blk as f32 * 0.5
+            })
+            .collect();
+        let xb = k.upload_new("rq_x", &data);
+        let cb = k.upload_new("rq_c", &cos);
+        let sb = k.upload_new("rq_s", &sin);
+        k.begin();
+        let mut enc = k.encoder();
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            k.rope_qk(&mut pass, &xb, &cb, &sb, seq, nh, hd, hidden, rs);
+        }
+        k.submit(enc);
+        let got = k.gpu().readback_f32(&xb, (seq * rs) as usize).expect("rope readback");
+        let mut worst_qk = 0.0f64;
+        let mut worst_v = 0.0f64;
+        for t in 0..seq as usize {
+            for head in 0..nh as usize {
+                let row = t * rs as usize + head * hd as usize;
+                let c = t * hd as usize;
+                for blk in [0usize, hidden as usize] {
+                    for i in 0..half as usize {
+                        let b = row + blk + i;
+                        let x1 = data[b];
+                        let x2 = data[b + half as usize];
+                        let w0 = x1 * cos[c + i] - x2 * sin[c + i];
+                        let w1 = x2 * cos[c + half as usize + i] + x1 * sin[c + half as usize + i];
+                        worst_qk = worst_qk
+                            .max((got[b] - w0).abs() as f64)
+                            .max((got[b + half as usize] - w1).abs() as f64);
+                    }
+                }
+                for i in 0..hd as usize {
+                    let b = row + 2 * hidden as usize + i;
+                    worst_v = worst_v.max((got[b] - data[b]).abs() as f64);
+                }
+            }
+        }
+        assert!(worst_qk < 1e-5, "Q/K maxdiff {worst_qk}");
+        assert_eq!(worst_v, 0.0, "the V block must be untouched, maxdiff {worst_v}");
     }
 }

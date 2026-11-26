@@ -705,12 +705,50 @@ impl Gpu {
         )
     }
 
+    /// A pipeline with `zero_initialize_workgroup_memory: false` **and** an explicit
+    /// pipeline layout.
+    ///
+    /// The explicit layout is what lets one bind group drive every tile tier and
+    /// every epilogue of the linear GEMM family: a bind group is exclusive to the
+    /// `BindGroupLayout` it was created from, and two pipelines built from an auto
+    /// layout each get their own, so `N` tiles x `M` epilogues would otherwise need
+    /// `N*M` duplicate bind groups per layer.
+    pub(crate) fn pipeline_layout_no_zero(
+        &self,
+        label: &str,
+        wgsl: &str,
+        entry: &str,
+        layout: &wgpu::PipelineLayout,
+    ) -> Result<wgpu::ComputePipeline> {
+        self.pipeline_full(
+            label,
+            wgsl,
+            entry,
+            wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                ..Default::default()
+            },
+            Some(layout),
+        )
+    }
+
     fn pipeline_opts(
         &self,
         label: &str,
         wgsl: &str,
         entry: &str,
         compilation_options: wgpu::PipelineCompilationOptions<'_>,
+    ) -> Result<wgpu::ComputePipeline> {
+        self.pipeline_full(label, wgsl, entry, compilation_options, None)
+    }
+
+    fn pipeline_full(
+        &self,
+        label: &str,
+        wgsl: &str,
+        entry: &str,
+        compilation_options: wgpu::PipelineCompilationOptions<'_>,
+        layout: Option<&wgpu::PipelineLayout>,
     ) -> Result<wgpu::ComputePipeline> {
         if std::env::var_os("DUMP_WGSL").is_some() {
             eprintln!("===== {label} =====\n{wgsl}");
@@ -722,7 +760,7 @@ impl Gpu {
         });
         let pipe = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
-            layout: None,
+            layout,
             module: &module,
             entry_point: Some(entry),
             compilation_options,

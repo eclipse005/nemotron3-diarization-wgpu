@@ -5,18 +5,44 @@
 //!    and diff against the CPU tower (and against `baseline/hidden/...final_ln.npy`).
 //! 3. Run the GPU head on the reference hidden states and diff against the CPU head.
 //!
-//! Usage:  cargo run --release --bin gpu_check [../baseline] [file-stem]
+//! Usage:  cargo run --release --bin gpu_check [../baseline] [file-stem] [ckpt]
+//!
+//! `LOGITS_4MODE_CHECK=1` replaces the whole flow: it treats argument 1 as an audio
+//! file (`.wav` or `.npy`) and compares CPU and GPU **raw logits end to end** in all
+//! four modes.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use nemotron3_diarization_wgpu::{read_f32, DeviceSelector, GpuEngine, Model, Weights};
+use nemotron3_diarization_wgpu::{
+    read_audio, read_f32, DeviceSelector, GemmEpilogue, GpuEngine, Model, StreamingMode, Weights,
+};
 
 fn maxdiff(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (*x as f64 - *y as f64).abs())
         .fold(0.0, f64::max)
+}
+
+/// `maxdiff`, `rms` and the number of sign flips at the 0.5 decision boundary.
+fn logits_stats(got: &[f32], want: &[f32], ns: usize) -> (f64, f64, usize) {
+    let n = got.len().min(want.len()) / ns * ns;
+    let (mut worst, mut sum_sq, mut flips) = (0.0f64, 0.0f64, 0usize);
+    for i in 0..n {
+        let g = got[i] as f64;
+        let w = want[i] as f64;
+        let d = (g - w).abs();
+        sum_sq += d * d;
+        worst = worst.max(d);
+        let sg = 1.0 / (1.0 + (-g).exp());
+        let sw = 1.0 / (1.0 + (-w).exp());
+        if (sg > 0.5) != (sw > 0.5) {
+            flips += 1;
+        }
+    }
+    let rms = if n == 0 { 0.0 } else { (sum_sq / n as f64).sqrt() };
+    (worst, rms, flips)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -26,14 +52,81 @@ fn main() -> anyhow::Result<()> {
         std::env::args().nth(3).unwrap_or_else(|| "../models/Nemotron-3-Diarization".into()),
     );
 
-    let w = Weights::load(&ckpt)?;
-    let cpu = Model::load(&ckpt)?;
     // `NEMOTRON_DEVICE` picks the adapter (e.g. `vulkan`, `vulkan:0`, `#1`, a name).
     // The default is the best GPU; DX12 is avoided because it hangs on this machine.
     let selector = match std::env::var("NEMOTRON_DEVICE") {
         Ok(v) => DeviceSelector::parse(&v)?,
         Err(_) => DeviceSelector::Gpu,
     };
+
+    if std::env::var("LOGITS_4MODE_CHECK").is_ok() {
+        // Argument 1 is an audio file here, not the baseline directory.
+        let samples = read_audio(&root)?;
+        println!(
+            "audio {}: {} samples ({:.2} s)",
+            root.display(),
+            samples.len(),
+            samples.len() as f64 / 16_000.0
+        );
+        let cpu = Model::load(&ckpt)?;
+        let gpu = Model::load_with_device(&ckpt, &selector)?;
+        if let Some(d) = gpu.gpu_describe() {
+            println!("  {d}");
+        }
+        let ns = cpu.num_speakers();
+        let mut failed = Vec::new();
+        println!("\nmode                frames   maxdiff      rms   flips/total   verdict");
+        for (name, mode) in [
+            ("offline", StreamingMode::Offline),
+            ("low_latency", StreamingMode::LowLatency),
+            ("very_low_latency", StreamingMode::VeryLowLatency),
+            ("ultra_low_latency", StreamingMode::UltraLowLatency),
+        ] {
+            let t = Instant::now();
+            let c = match mode {
+                StreamingMode::Offline => cpu.run_offline(&samples)?,
+                other => cpu.run_streaming(&samples, other)?,
+            };
+            let cpu_s = t.elapsed().as_secs_f64();
+            let t = Instant::now();
+            let g = match mode {
+                StreamingMode::Offline => gpu.run_offline(&samples)?,
+                other => gpu.run_streaming(&samples, other)?,
+            };
+            let gpu_s = t.elapsed().as_secs_f64();
+            let n = c.num_frames.min(g.num_frames);
+            let (worst, rms, flips) = logits_stats(
+                &g.logits[..n * ns],
+                &c.logits[..n * ns],
+                ns,
+            );
+            let ok = worst < 2e-2 && flips == 0;
+            if !ok {
+                failed.push(name);
+            }
+            println!(
+                "{name:<18} {n:>6} {worst:>9.3e} {rms:>8.3e} {:>6}/{:<6} {:>9}   cpu {cpu_s:5.2}s gpu {gpu_s:5.2}s",
+                flips,
+                n * ns,
+                if ok { "ok" } else { "FAIL" }
+            );
+            if c.num_frames != g.num_frames {
+                eprintln!(
+                    "  {}: frame count differs, cpu {} gpu {}",
+                    name, c.num_frames, g.num_frames
+                );
+            }
+        }
+        if failed.is_empty() {
+            println!("\nall four modes: raw logits match the CPU path (maxdiff < 2e-2, flips 0).");
+            return Ok(());
+        }
+        eprintln!("\nfailed modes: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+
+    let w = Weights::load(&ckpt)?;
+    let cpu = Model::load(&ckpt)?;
     let mut gpu = GpuEngine::load_with_device(&cpu.cfg, &w, &selector)?;
     println!("gpu: {}", gpu.describe());
     if std::env::var("EMBED_CHECK").is_ok() {
@@ -99,7 +192,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if std::env::var("SM_CHECK").is_ok() {
-        for (rows, cols, valid) in [(3040u32, 380u32, 380u32), (5472, 684, 684), (5472, 684, 683), (17, 64, 40), (8, 8, 5)] {
+        // `subgroup_mode` is what `attn_sm` was generated for; `valid == 0` covers
+        // the fully masked row, which used to divide by zero.
+        println!("  attn_sm generated for {:?} ({} rows/workgroup)", gpu.subgroup_mode(), gpu.attn_sm_rows());
+        for (rows, cols, valid) in [(3040u32, 380u32, 380u32), (5472, 684, 684), (5472, 684, 683), (17, 64, 40), (8, 8, 5), (16, 512, 512), (16, 512, 0)] {
             let d = gpu.check_attn_softmax(rows, cols, valid);
             println!(
                 "  softmax {rows}x{cols} valid={valid}: maxdiff {d:.3e}  {}",
@@ -111,9 +207,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::var("GEMM_CHECK").is_ok() {
         // `GEMM_SHAPE=m,n,k` narrows this to one case, which is how a kernel
         // edit gets bisected down to a single tile/k combination.
-        // The `n` values deliberately include a partial tile (100) and a very
-        // narrow one (8, the head's `out_proj`): a column-mapping bug that only
-        // shows up off the tile boundary passes every full-tile shape.
+        // The `n` values deliberately include a narrow one (8, the head's
+        // `out_proj`): a column-mapping bug that only shows up off the tile
+        // boundary passes every full-tile shape.
         let mut shapes: Vec<(u32, u32, u32)> = vec![
             (128, 128, 512),
             (380, 512, 512),
@@ -123,24 +219,82 @@ fn main() -> anyhow::Result<()> {
             (380, 100, 512),
             (380, 8, 512),
             (17, 24, 512),
+            (380, 192, 512),
+            (380, 8, 192),
         ];
         if let Ok(v) = std::env::var("GEMM_SHAPE") {
             let p: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             assert_eq!(p.len(), 3, "GEMM_SHAPE wants m,n,k");
             shapes = vec![(p[0], p[1], p[2])];
         }
+        println!(
+            "  tiles {:?} | forced tile {:?}",
+            gpu.linear_tiles(),
+            std::env::var("NEMOTRON_GEMM_TILE").ok()
+        );
         for (m, n, k) in shapes {
             let d = gpu.check_gemm(m, n, k);
-            println!("  gemm {m}x{n}x{k}: maxdiff {d:.3e}  {}", if d < 1e-3 { "ok" } else { "FAIL" });
+            println!(
+                "  gemm {m}x{n}x{k} [{}]: maxdiff {d:.3e}  {}",
+                gpu.linear_tile_of(m, n).label(),
+                if d < 1e-3 { "ok" } else { "FAIL" }
+            );
         }
         return Ok(());
     }
+    if std::env::var("GEMM_EPI_CHECK").is_ok() {
+        // Every tile x every epilogue, on the shapes the model actually launches plus
+        // the narrow `out_proj` and the small head projections. `check_gemm_tile`
+        // forces the tier, so this is the check the unit tests cannot do on a device
+        // that does not compile all three.
+        let tiles = gpu.linear_tiles().to_vec();
+        let shapes: [(u32, u32, u32); 5] = [
+            (128, 512, 512),
+            (380, 192, 512),
+            (380, 8, 192),
+            (17, 24, 512),
+            (505, 512, 512),
+        ];
+        let mut worst_all = 0.0f64;
+        for tile in tiles {
+            for ep in GemmEpilogue::ALL {
+                let mut worst = 0.0f64;
+                for (m, n, k) in shapes {
+                    worst = worst.max(gpu.check_gemm_tile(m, n, k, ep, Some(tile)));
+                }
+                worst_all = worst_all.max(worst);
+                println!(
+                    "  gemm {} / {:<12} maxdiff {worst:.3e}  {}",
+                    tile.label(),
+                    ep.label(),
+                    if worst < 1e-3 { "ok" } else { "FAIL" }
+                );
+            }
+        }
+        println!("  worst {}", if worst_all < 1e-3 { "ok" } else { "FAIL" });
+        return Ok(());
+    }
     if std::env::var("GEMM_BENCH").is_ok() {
+        // Tier A/B: run this with `NEMOTRON_GEMM_TILE=auto`, `128x64` and `64x64` and
+        // diff the lines. `n` is the layer's output width, so 512 is `o`/`fc2`,
+        // 1536 the packed `qkv` and 2048 `fc1` -- the three shapes the tower runs.
+        use nemotron3_diarization_wgpu::GemmEpilogue as E;
         gpu.warm_gpu();
-        for seq in [64u32, 128, 256, 380, 512, 684] {
-            let _ = gpu.bench_gemm(seq, 5);
-            let (ms, tflops) = gpu.bench_gemm(seq, 40);
-            println!("  gemm {seq}x512x512 x40  {ms:.1} ms  {tflops:.2} TFLOP/s");
+        let seqs: Vec<u32> = std::env::var("GEMM_SEQ")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![64, 128, 256, 380, 505, 684]);
+        println!("tile(seq,n)                 ms      TFLOP/s");
+        for (n, ep) in [(512u32, E::ResidualAdd), (1536, E::Plain), (2048, E::Gelu)] {
+            for seq in &seqs {
+                let seq = *seq;
+                let _ = gpu.bench_gemm(seq, n, ep, 5);
+                let (ms, tflops) = gpu.bench_gemm(seq, n, ep, 40);
+                println!(
+                    "  {:<10} {seq:>4} n={n:<5} {ms:>7.1} {tflops:>8.2}",
+                    gpu.linear_tile_of(seq, n).label()
+                );
+            }
         }
         return Ok(());
     }
@@ -155,9 +309,9 @@ fn main() -> anyhow::Result<()> {
     if std::env::var("TOWER_CURVE").is_ok() {
         // Where does a tower's time actually go, as a function of seq? The
         // streaming modes walk seq from 4/8/13 up to ~541, and every number
-        // measured so far was at seq 380-684, i.e. only the fat end. This
+        // measured in Stage 1 was at seq 380-684, i.e. only the fat end. This
         // prints full-tower time next to linear-GEMM-only time and attention
-        // time so the non-GEMM residue (softmax, elementwise, per-dispatch
+        // time so the non-GEMM residue (softmax, layer norms, per-dispatch
         // overhead, and the idle SMs when gy*gx < 6) is visible directly.
         use nemotron3_diarization_wgpu::{S_ADD, S_ALL, S_ATTN, S_FC1, S_FC2, S_GELU, S_LN, S_O, S_QKV, S_ROPE, S_SM};
         let seqs: Vec<u32> = std::env::var("STAGE_SEQ")
@@ -177,8 +331,8 @@ fn main() -> anyhow::Result<()> {
             // 2 layers-worth of the four linear GEMMs, per tower
             let flop = 2.0 * seq as f64 * (1536.0 * 512.0 + 512.0 * 512.0 + 2048.0 * 512.0 + 512.0 * 2048.0) * 31.0;
             let per_tower = full * 1000.0; // ms
-            // ~10 dispatches per layer x 31 layers is the tower's dispatch count
-            let dispatches = 31.0 * 12.0;
+            // 10 dispatches per layer x 31 layers, plus the two shared layer norms.
+            let dispatches = 31.0 * 10.0 + 2.0;
             println!(
                 "{seq:<5} {full:7.3}ms {lin_t:7.3}ms {attn_t:6.3}ms {other:6.3}ms {:>9.3} {:>17.3} {:>13.4}",
                 flop / (lin_t * 1e9),
@@ -199,12 +353,13 @@ fn main() -> anyhow::Result<()> {
             .unwrap_or(20);
         // Default is the fat end, but the streaming modes actually run at the seq
         // values round 18 found to matter most -- 385..512 is 36% of
-        // `ultra_low_latency`'s steps and is where the wave-quantization cliff
-        // sits -- so `ATTN_SEQ=392,512` measures where the work is.
+        // `ultra_low_latency`'s steps -- so `ATTN_SEQ=392,512` measures where the
+        // work is.
         let attn_seqs: Vec<u32> = std::env::var("ATTN_SEQ")
             .ok()
             .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
             .unwrap_or_else(|| vec![380, 505, 684]);
+        println!("gemm tiles {:?} | ln/attn_sm {:?}", gpu.linear_tiles(), gpu.subgroup_mode());
         for seq in attn_seqs {
             println!("\nattention, seq {seq}, {iters} layers each");
             for (name, bit) in [
@@ -222,9 +377,8 @@ fn main() -> anyhow::Result<()> {
             let attn = full - no_attn;
             // `attn` is `full - no_attn`, and both are totals over `iters` *towers*,
             // each of which runs all 31 layers -- so the flop count needs the x31.
-            // Without it the printed figure is 31x too low (it read 0.014
-            // TFLOP/s at seq 392 where the real value is 0.42), which is the same
-            // class of error as round 9's un-divided tower total.
+            // Without it the printed figure is 31x too low, which is the same class
+            // of error as round 9's un-divided tower total.
             let fl = 2.0 * 2.0 * seq as f64 * seq as f64 * 8.0 * 64.0 * 31.0 * iters as f64;
             println!(
                 "  {:<10} {attn:>8.1} ms  ({:.1} us/tower)  {:.1} GFLOP -> {:.3} TFLOP/s",
@@ -233,7 +387,6 @@ fn main() -> anyhow::Result<()> {
                 fl / 1e9,
                 fl / (attn * 1e9)
             );
-            // rest of the tower, for reference
             println!("  {:<10} {:>8.1} ms", "no attn", no_attn);
             for (name, bit) in [
                 ("qkv gemm", S_QKV),
@@ -241,7 +394,7 @@ fn main() -> anyhow::Result<()> {
                 ("fc1 gemm", S_FC1),
                 ("fc2 gemm", S_FC2),
                 ("layer_norm", S_LN),
-                ("rope", S_ROPE),
+                ("rope_qk", S_ROPE),
                 ("gelu", S_GELU),
                 ("add", S_ADD),
             ] {
@@ -267,12 +420,12 @@ fn main() -> anyhow::Result<()> {
                 ("attn", S_ATTN),
                 ("qkv gemm", S_QKV),
                 ("o gemm", S_O),
-                ("fc1 gemm", S_FC1),
+                ("fc1 gemm (gelu)", S_FC1),
                 ("fc2 gemm", S_FC2),
                 ("layer_norm", S_LN),
-                ("rope", S_ROPE),
-                ("gelu", S_GELU),
-                ("residual add", S_ADD),
+                ("rope_qk", S_ROPE),
+                ("gelu (fused)", S_GELU),
+                ("residual add (fused)", S_ADD),
             ] {
                 let t = gpu.bench_stages(seq, seq, S_ALL & !bit, iters);
                 println!(
