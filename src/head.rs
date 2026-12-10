@@ -24,7 +24,7 @@ use rayon::prelude::*;
 
 use crate::config::{HeadConfig, ModelConfig};
 use crate::error::Result;
-use crate::tensor::{linear, relu};
+use crate::tensor::{linear_t, relu, transpose};
 use crate::weights::Weights;
 
 /// Every intermediate of [`Head::trace`], for diffing one stage at a time.
@@ -43,6 +43,7 @@ pub struct Head {
     /// encoder width feeding `proj` (`audio_config.hidden_size`).
     in_dim: usize,
     up: usize,
+    /// `[in, out]` — transposed once at load for `linear_t`.
     proj_w: Vec<f32>,
     proj_b: Vec<f32>,
     /// `[hidden * up, hidden, 3]` — PyTorch `Conv1d(out, in, k)` layout.
@@ -68,13 +69,17 @@ impl Head {
             cfg: cfg.clone(),
             in_dim: h,
             up,
-            proj_w: get(&format!("{P}.proj.weight"), &[hh, h])?,
+            proj_w: transpose(&get(&format!("{P}.proj.weight"), &[hh, h])?, hh, h),
             proj_b: get(&format!("{P}.proj.bias"), &[hh])?,
             conv_w: get(&format!("{P}.upsampler.conv.weight"), &[hh * up, hh, 3])?,
             conv_b: get(&format!("{P}.upsampler.conv.bias"), &[hh * up])?,
-            dense_w: get("classifier.dense.weight", &[hh, hh])?,
+            dense_w: transpose(&get("classifier.dense.weight", &[hh, hh])?, hh, hh),
             dense_b: get("classifier.dense.bias", &[hh])?,
-            out_w: get("classifier.out_proj.weight", &[cfg.num_speakers, hh])?,
+            out_w: transpose(
+                &get("classifier.out_proj.weight", &[cfg.num_speakers, hh])?,
+                cfg.num_speakers,
+                hh,
+            ),
             out_b: get("classifier.out_proj.bias", &[cfg.num_speakers])?,
         })
     }
@@ -130,13 +135,13 @@ impl Head {
     /// `(projected, upsampled, logits)`.
     pub fn trace(&self, encoder_out: &[f32], frames: usize) -> HeadTrace {
         let hh = self.cfg.hidden_size;
-        let projected = linear(encoder_out, frames, self.in_dim, &self.proj_w, hh, Some(&self.proj_b));
+        let projected = linear_t(encoder_out, frames, self.in_dim, &self.proj_w, hh, Some(&self.proj_b));
         let up = self.upsample(&projected, frames);
         let up_frames = frames * self.up;
         let r1 = relu(&up, up_frames * hh);
-        let dense = linear(&r1, up_frames, hh, &self.dense_w, hh, Some(&self.dense_b));
+        let dense = linear_t(&r1, up_frames, hh, &self.dense_w, hh, Some(&self.dense_b));
         let r2 = relu(&dense, up_frames * hh);
-        let logits = linear(&r2, up_frames, hh, &self.out_w, self.cfg.num_speakers, Some(&self.out_b));
+        let logits = linear_t(&r2, up_frames, hh, &self.out_w, self.cfg.num_speakers, Some(&self.out_b));
         HeadTrace { projected, upsampled: up, r1, dense, r2, logits }
     }
 
@@ -146,13 +151,13 @@ impl Head {
     /// sides — pass the whole `cached ++ chunk ++ look-ahead` window, then slice.
     pub fn forward(&self, encoder_out: &[f32], frames: usize) -> Vec<f32> {
         let hh = self.cfg.hidden_size;
-        let projected = linear(encoder_out, frames, self.in_dim, &self.proj_w, hh, Some(&self.proj_b));
+        let projected = linear_t(encoder_out, frames, self.in_dim, &self.proj_w, hh, Some(&self.proj_b));
         let up = self.upsample(&projected, frames);
         let up_frames = frames * self.up;
         // out_proj(relu(dense(relu(x)))) -- a ReLU on *both* sides of the dense layer
         let r1 = relu(&up, up_frames * hh);
-        let d = linear(&r1, up_frames, hh, &self.dense_w, hh, Some(&self.dense_b));
+        let d = linear_t(&r1, up_frames, hh, &self.dense_w, hh, Some(&self.dense_b));
         let r2 = relu(&d, up_frames * hh);
-        linear(&r2, up_frames, hh, &self.out_w, self.cfg.num_speakers, Some(&self.out_b))
+        linear_t(&r2, up_frames, hh, &self.out_w, self.cfg.num_speakers, Some(&self.out_b))
     }
 }

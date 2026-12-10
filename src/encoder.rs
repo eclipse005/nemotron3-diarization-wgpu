@@ -17,12 +17,12 @@ use rayon::prelude::*;
 
 use crate::config::AudioConfig;
 use crate::error::Result;
-use crate::tensor::{gelu, layer_norm, linear, softmax_last};
+use crate::tensor::{gelu, layer_norm, linear_t, softmax_last, transpose};
 use crate::weights::Weights;
 
 pub struct Tower {
     pub cfg: AudioConfig,
-    embed_proj: Vec<f32>, // [hidden, sub * n_mels]
+    embed_proj: Vec<f32>, // [sub * n_mels, hidden] — transposed for `linear_t`
     input_ln_w: Vec<f32>,
     input_ln_b: Vec<f32>,
     layers: Vec<Block>,
@@ -33,6 +33,8 @@ pub struct Tower {
 struct Block {
     ln1_w: Vec<f32>,
     ln1_b: Vec<f32>,
+    // Every `nn.Linear` weight is stored transposed (`[in, out]`) for
+    // `linear_t`; the transpose is a permutation done once at load.
     q: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
@@ -61,10 +63,14 @@ impl Tower {
             Ok(w.tensor(n, shape)?.to_vec())
         };
 
-        let embed_proj = get(
-            &format!("{P}.embedder.projection.weight"),
-            &[h, cfg.subsampling_factor * cfg.num_mel_bins],
-        )?;
+        let embed_proj = transpose(
+            &get(
+                &format!("{P}.embedder.projection.weight"),
+                &[h, cfg.subsampling_factor * cfg.num_mel_bins],
+            )?,
+            h,
+            cfg.subsampling_factor * cfg.num_mel_bins,
+        );
         let input_ln_w = get(&format!("{P}.input_layer_norm.weight"), &[h])?;
         let input_ln_b = get(&format!("{P}.input_layer_norm.bias"), &[h])?;
 
@@ -76,16 +82,24 @@ impl Tower {
             layers.push(Block {
                 ln1_w: get(&format!("{b}.layer_norm1.weight"), &[h])?,
                 ln1_b: get(&format!("{b}.layer_norm1.bias"), &[h])?,
-                q: get(&format!("{b}.self_attn.q_proj.weight"), &[h, h])?,
-                k: get(&format!("{b}.self_attn.k_proj.weight"), &[kv * hd, h])?,
-                v: get(&format!("{b}.self_attn.v_proj.weight"), &[h, h])?,
-                o: get(&format!("{b}.self_attn.o_proj.weight"), &[h, h])?,
+                q: transpose(&get(&format!("{b}.self_attn.q_proj.weight"), &[h, h])?, h, h),
+                k: transpose(&get(&format!("{b}.self_attn.k_proj.weight"), &[kv * hd, h])?, h, h),
+                v: transpose(&get(&format!("{b}.self_attn.v_proj.weight"), &[h, h])?, h, h),
+                o: transpose(&get(&format!("{b}.self_attn.o_proj.weight"), &[h, h])?, h, h),
                 o_bias: get(&format!("{b}.self_attn.o_proj.bias"), &[h])?,
                 ln2_w: get(&format!("{b}.layer_norm2.weight"), &[h])?,
                 ln2_b: get(&format!("{b}.layer_norm2.bias"), &[h])?,
-                fc1: get(&format!("{b}.mlp.fc1.weight"), &[cfg.intermediate_size, h])?,
+                fc1: transpose(
+                    &get(&format!("{b}.mlp.fc1.weight"), &[cfg.intermediate_size, h])?,
+                    cfg.intermediate_size,
+                    h,
+                ),
                 fc1_bias: get(&format!("{b}.mlp.fc1.bias"), &[cfg.intermediate_size])?,
-                fc2: get(&format!("{b}.mlp.fc2.weight"), &[h, cfg.intermediate_size])?,
+                fc2: transpose(
+                    &get(&format!("{b}.mlp.fc2.weight"), &[h, cfg.intermediate_size])?,
+                    h,
+                    cfg.intermediate_size,
+                ),
                 fc2_bias: get(&format!("{b}.mlp.fc2.bias"), &[h])?,
             });
         }
@@ -138,7 +152,7 @@ impl Tower {
             let src = &input_features[lo * sub * mels..end_mel * mels];
             buf[..src.len()].copy_from_slice(src);
         }
-        linear(&buf, groups, sub * mels, &self.embed_proj, h, None)
+        linear_t(&buf, groups, sub * mels, &self.embed_proj, h, None)
     }
 
     /// The encoder's input `layer_norm`, exposed so the reference's `input_ln` dump
@@ -246,16 +260,16 @@ impl Tower {
 
         // --- attention sub-block, pre-norm ---
         let n1 = layer_norm(x, seq, h, &blk.ln1_w, &blk.ln1_b);
-        let q = linear(&n1, seq, h, &blk.q, h, None);
-        let k = linear(&n1, seq, h, &blk.k, h, None);
-        let v = linear(&n1, seq, h, &blk.v, h, None);
+        let q = linear_t(&n1, seq, h, &blk.q, h, None);
+        let k = linear_t(&n1, seq, h, &blk.k, h, None);
+        let v = linear_t(&n1, seq, h, &blk.v, h, None);
 
         let q = apply_rope(&q, seq, nh, hd, cos, sin);
         let k = apply_rope(&k, seq, nh, hd, cos, sin);
 
         // `ctx` is [seq, nh * hd] which is [seq, h] because nh * hd == hidden_size
         let ctx = attention(&q, &k, &v, seq, nh, hd, valid);
-        let attn_out = linear(&ctx, seq, h, &blk.o, h, Some(&blk.o_bias));
+        let attn_out = linear_t(&ctx, seq, h, &blk.o, h, Some(&blk.o_bias));
 
         let mut x1 = x.to_vec();
         for i in 0..seq * h {
@@ -265,9 +279,9 @@ impl Tower {
         // --- MLP sub-block, pre-norm ---
         let n2 = layer_norm(&x1, seq, h, &blk.ln2_w, &blk.ln2_b);
         let inter = self.cfg.intermediate_size;
-        let ff = linear(&n2, seq, h, &blk.fc1, inter, Some(&blk.fc1_bias));
+        let ff = linear_t(&n2, seq, h, &blk.fc1, inter, Some(&blk.fc1_bias));
         let ff = gelu(&ff, seq * inter);
-        let ff = linear(&ff, seq, inter, &blk.fc2, h, Some(&blk.fc2_bias));
+        let ff = linear_t(&ff, seq, inter, &blk.fc2, h, Some(&blk.fc2_bias));
         for i in 0..seq * h {
             x1[i] += ff[i];
         }
@@ -301,28 +315,119 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], seq: usize, nh: usize, hd: usize, 
     let scaling = 1.0 / (hd as f32).sqrt();
     let mut out = vec![0.0f32; seq * nh * hd];
     out.par_chunks_mut(nh * hd).enumerate().for_each(|(qi, orow)| {
+        let qrow = &q[qi * nh * hd..(qi + 1) * nh * hd];
+        // One score row and one accumulator per query row, reused across heads.
+        let mut scores = vec![0.0f32; valid];
+        let mut acc = vec![0.0f32; hd];
         for head in 0..nh {
-            let qb = (qi * nh + head) * hd;
-            let mut scores = vec![0.0f32; valid];
-            for j in 0..valid {
-                let kb = (j * nh + head) * hd;
-                let mut acc = 0.0f32;
+            let qb = head * hd;
+            // Four keys at a time: one `q` load feeds four independent dot
+            // products. Each score still sums over `d` ascending.
+            let mut j = 0;
+            while j + 4 <= valid {
+                let k0 = &k[(j * nh + head) * hd..][..hd];
+                let k1 = &k[((j + 1) * nh + head) * hd..][..hd];
+                let k2 = &k[((j + 2) * nh + head) * hd..][..hd];
+                let k3 = &k[((j + 3) * nh + head) * hd..][..hd];
+                let (mut a0, mut a1, mut a2, mut a3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                 for d in 0..hd {
-                    acc += q[qb + d] * k[kb + d];
+                    let qv = qrow[qb + d];
+                    a0 += qv * k0[d];
+                    a1 += qv * k1[d];
+                    a2 += qv * k2[d];
+                    a3 += qv * k3[d];
                 }
-                scores[j] = acc * scaling;
+                scores[j] = a0 * scaling;
+                scores[j + 1] = a1 * scaling;
+                scores[j + 2] = a2 * scaling;
+                scores[j + 3] = a3 * scaling;
+                j += 4;
+            }
+            while j < valid {
+                let kb = (j * nh + head) * hd;
+                let mut a = 0.0f32;
+                for d in 0..hd {
+                    a += qrow[qb + d] * k[kb + d];
+                }
+                scores[j] = a * scaling;
+                j += 1;
             }
             softmax_last(&mut scores, 1, valid);
-            let ob = head * hd;
-            for d in 0..hd {
-                let mut acc = 0.0f32;
-                for j in 0..valid {
-                    acc += scores[j] * v[(j * nh + head) * hd + d];
+            // `j` outer, `d` inner: every output still accumulates over `j`
+            // ascending, and the inner loop walks `v` contiguously, which is what
+            // lets it vectorize. The old `d` outer form re-read `v` with a
+            // `nh * hd` stride for each of `hd` passes.
+            acc.fill(0.0);
+            for (j, &s) in scores.iter().enumerate().take(valid) {
+                let base = (j * nh + head) * hd;
+                for (d, a) in acc.iter_mut().enumerate() {
+                    *a += s * v[base + d];
                 }
-                orow[ob + d] = acc;
             }
+            orow[head * hd..(head + 1) * hd].copy_from_slice(&acc);
         }
     });
     out
 }
 
+#[cfg(test)]
+mod tests {
+    use super::attention;
+    use crate::tensor::softmax_last;
+
+    /// The block/unroll rewrite is only a reordering of *independent* chains, so
+    /// it has to reproduce the literal transcription bit for bit.
+    fn naive(q: &[f32], k: &[f32], v: &[f32], seq: usize, nh: usize, hd: usize, valid: usize) -> Vec<f32> {
+        let scaling = 1.0 / (hd as f32).sqrt();
+        let mut out = vec![0.0f32; seq * nh * hd];
+        for qi in 0..seq {
+            for head in 0..nh {
+                let qb = (qi * nh + head) * hd;
+                let mut scores = vec![0.0f32; valid];
+                for j in 0..valid {
+                    let kb = (j * nh + head) * hd;
+                    let mut acc = 0.0f32;
+                    for d in 0..hd {
+                        acc += q[qb + d] * k[kb + d];
+                    }
+                    scores[j] = acc * scaling;
+                }
+                softmax_last(&mut scores, 1, valid);
+                for d in 0..hd {
+                    let mut acc = 0.0f32;
+                    for j in 0..valid {
+                        acc += scores[j] * v[(j * nh + head) * hd + d];
+                    }
+                    out[qi * nh * hd + head * hd + d] = acc;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn attention_is_bit_identical_to_the_naive_form() {
+        for (seq, nh, hd, valid) in [
+            (1usize, 2usize, 8usize, 1usize),
+            (3, 2, 16, 5),
+            (5, 4, 64, 9),
+            (2, 1, 4, 7),
+            (7, 2, 64, 13),
+        ] {
+            let q: Vec<f32> = (0..seq * nh * hd)
+                .map(|i| ((i * 29 % 83) as f32 - 41.0) * 0.017)
+                .collect();
+            let k: Vec<f32> = (0..valid * nh * hd)
+                .map(|i| ((i * 31 % 89) as f32 - 44.0) * 0.011)
+                .collect();
+            let v: Vec<f32> = (0..valid * nh * hd)
+                .map(|i| ((i * 43 % 79) as f32 - 39.0) * 0.019)
+                .collect();
+            assert_eq!(
+                attention(&q, &k, &v, seq, nh, hd, valid),
+                naive(&q, &k, &v, seq, nh, hd, valid),
+                "seq={seq} nh={nh} hd={hd} valid={valid}"
+            );
+        }
+    }
+}
