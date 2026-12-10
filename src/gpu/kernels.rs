@@ -472,6 +472,9 @@ pub struct Kernels {
     uniforms8: Vec<wgpu::Buffer>,
     uni_used8: usize,
     dummy_bias: wgpu::Buffer,
+    /// Whether the `n <= 512` narrow-tile clause applies on this adapter.
+    /// It is the six-SM crossover, so it is enabled only on discrete cards.
+    narrow_small_n: std::cell::Cell<bool>,
 }
 
 impl Kernels {
@@ -502,6 +505,12 @@ impl Kernels {
         let pipes = Pipes::new(&gpu, plan)?;
         let dummy_bias = gpu.storage("dummy_bias", 2048 * 4);
         gpu.upload_f32(&dummy_bias, &[0.0f32; 2048]);
+        // The `n <= 512` clause is the six-SM crossover measured on a discrete
+        // P104-100; an integrated GPU's shared memory system prefers the wide
+        // tile on the same shape (M4: 0.228 s against 0.243 s for the whole
+        // forward). The padding clauses stay geometry-only, and
+        // `NEMOTRON_GEMM_TILE` still overrides everything.
+        let narrow_small_n = gpu.info.device_type == wgpu::DeviceType::DiscreteGpu;
         Ok(Self {
             gpu,
             pipes,
@@ -510,6 +519,7 @@ impl Kernels {
             uni_used: 0,
             uni_used8: 0,
             dummy_bias,
+            narrow_small_n: std::cell::Cell::new(narrow_small_n),
         })
     }
 
@@ -576,7 +586,12 @@ impl Kernels {
 
     /// The tile one `[m, n]` linear dispatch will use.
     pub fn linear_tile(&self, m: u32, n: u32) -> GemmTile {
-        pick_linear_tile(m, n, &self.pipes.linear_tiles)
+        pick_linear_tile(m, n, &self.pipes.linear_tiles, self.narrow_small_n.get())
+    }
+
+    /// Replace the measured `n <= 512` clause with this adapter's own result.
+    pub fn set_narrow_small_n(&self, value: bool) {
+        self.narrow_small_n.set(value);
     }
 
     /// `(gx, gy)` of one linear dispatch: `ceil(n / BN)` by `ceil(m / BM)`.
@@ -1053,7 +1068,7 @@ mod gpu_tests {
         match ep {
             GemmEpilogue::Plain => acc,
             GemmEpilogue::Relu => acc.max(0.0),
-            GemmEpilogue::Gelu => 0.5 * acc * (1.0 + erf_as(acc * 0.7071067811865476)),
+            GemmEpilogue::Gelu => 0.5 * acc * (1.0 + erf_as(acc * std::f32::consts::FRAC_1_SQRT_2)),
             GemmEpilogue::ResidualAdd => residual + acc,
         }
     }

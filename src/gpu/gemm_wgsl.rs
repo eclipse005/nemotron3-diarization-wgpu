@@ -1158,10 +1158,13 @@ pub fn gemm_tile_override() -> Option<GemmTile> {
 /// with few SMs the narrow tile wins whenever the grid is small enough that
 /// occupancy — not per-workgroup efficiency — is what limits the dispatch, and
 /// whenever the wide tile would spend a whole tile row past the end of `M`.
-/// `linear_prefers_narrow` is the measured boundary (see the Stage 2 report); it
-/// depends on `(M, N)` only, so a unit test can pin it without a GPU.
-pub fn pick_linear_tile(m: u32, n: u32, avail: &[GemmTile]) -> GemmTile {
-    if avail.contains(&GemmTile::Tile128x64K32) && !linear_prefers_narrow(m, n) {
+/// `linear_prefers_narrow` is the measured boundary (see the Stage 2 report).
+/// `narrow_small_n` gates its `n <= 512` clause: that clause is the one part of
+/// the boundary that is a property of the card — six SMs against an integrated
+/// GPU's many resident workgroups — rather than of the geometry, so `Kernels`
+/// enables it only on discrete adapters.
+pub fn pick_linear_tile(m: u32, n: u32, avail: &[GemmTile], narrow_small_n: bool) -> GemmTile {
+    if avail.contains(&GemmTile::Tile128x64K32) && !linear_prefers_narrow(m, n, narrow_small_n) {
         GemmTile::Tile128x64K32
     } else if avail.contains(&GemmTile::Tile64x64K32) {
         GemmTile::Tile64x64K32
@@ -1193,8 +1196,8 @@ pub fn pick_linear_tile(m: u32, n: u32, avail: &[GemmTile]) -> GemmTile {
 ///
 /// The final clause keeps a nearly empty grid (fewer than six workgroups, i.e. a
 /// single ragged wave) on the narrow tile whatever the widths are.
-pub fn linear_prefers_narrow(m: u32, n: u32) -> bool {
-    if n <= 512 || m <= 96 || (m <= 256 && n <= 1536) {
+pub fn linear_prefers_narrow(m: u32, n: u32, narrow_small_n: bool) -> bool {
+    if (narrow_small_n && n <= 512) || m <= 96 || (m <= 256 && n <= 1536) {
         return true;
     }
     let wide_grid = n.div_ceil(64).max(1) * m.div_ceil(128).max(1);
@@ -1317,38 +1320,46 @@ mod linear_family_tests {
         // n == 512 is starved at any seq: 8 column tiles is not a wave on 6 SMs
         // until the row tile adds some.
         for seq in [4u32, 64, 128, 341, 380, 505, 541] {
-            assert_eq!(pick_linear_tile(seq, 512, &all), GemmTile::Tile64x64K32, "seq={seq} n=512");
+            assert_eq!(pick_linear_tile(seq, 512, &all, true), GemmTile::Tile64x64K32, "seq={seq} n=512");
         }
         // Wide projections keep the 128-row tile once the grid is big enough...
         for (seq, n) in [(505u32, 1536u32), (541, 1536), (505, 2048), (684, 2048), (464, 2048)] {
-            assert_eq!(pick_linear_tile(seq, n, &all), GemmTile::Tile128x64K32, "seq={seq} n={n}");
+            assert_eq!(pick_linear_tile(seq, n, &all, true), GemmTile::Tile128x64K32, "seq={seq} n={n}");
         }
         // ... and switch to the narrow one where the wide tile's row padding is
         // what dominates: the rows the caller never asked for, or a grid too small
         // to fill the SMs.
         for (seq, n) in [(4u32, 1536u32), (64, 2048), (96, 2048), (256, 1536), (17, 2048)] {
-            assert_eq!(pick_linear_tile(seq, n, &all), GemmTile::Tile64x64K32, "seq={seq} n={n}");
+            assert_eq!(pick_linear_tile(seq, n, &all, true), GemmTile::Tile64x64K32, "seq={seq} n={n}");
         }
         // The measured crossover for the wide projections: 128 rows is enough
         // padding to be worth it from `m = 384` up at `n >= 1536`, and from
         // `m = 272`-ish at `n = 2048`.
         for (seq, n) in [(380u32, 1536u32), (505, 1536), (341, 2048), (380, 2048)] {
-            assert_eq!(pick_linear_tile(seq, n, &all), GemmTile::Tile128x64K32, "seq={seq} n={n}");
+            assert_eq!(pick_linear_tile(seq, n, &all, true), GemmTile::Tile128x64K32, "seq={seq} n={n}");
         }
         // A device that only has the 16 KiB tier gets it whatever the geometry.
         let k16 = [GemmTile::Tile64x64K16];
-        assert_eq!(pick_linear_tile(512, 2048, &k16), GemmTile::Tile64x64K16);
-        assert_eq!(pick_linear_tile(4, 8, &k16), GemmTile::Tile64x64K16);
+        assert_eq!(pick_linear_tile(512, 2048, &k16, true), GemmTile::Tile64x64K16);
+        assert_eq!(pick_linear_tile(4, 8, &k16, true), GemmTile::Tile64x64K16);
         // The predicate itself, so a change to the rule fails here and not only in
         // a benchmark.
-        assert!(linear_prefers_narrow(380, 512));
-        assert!(linear_prefers_narrow(684, 512));
-        assert!(linear_prefers_narrow(64, 2048));
-        assert!(linear_prefers_narrow(256, 1536));
-        assert!(!linear_prefers_narrow(256, 2048));
-        assert!(!linear_prefers_narrow(380, 1536));
-        assert!(!linear_prefers_narrow(684, 2048));
-        assert!(linear_prefers_narrow(17, 24));
+        assert!(linear_prefers_narrow(380, 512, true));
+        assert!(linear_prefers_narrow(684, 512, true));
+        assert!(linear_prefers_narrow(64, 2048, true));
+        assert!(linear_prefers_narrow(256, 1536, true));
+        assert!(!linear_prefers_narrow(256, 2048, true));
+        assert!(!linear_prefers_narrow(380, 1536, true));
+        assert!(!linear_prefers_narrow(684, 2048, true));
+        assert!(linear_prefers_narrow(17, 24, true));
+        // The integrated-GPU counterpart: the `n <= 512` clause is the device's,
+        // the padding clauses stay geometry's.
+        assert!(!linear_prefers_narrow(380, 512, false));
+        assert!(!linear_prefers_narrow(684, 512, false));
+        assert!(linear_prefers_narrow(64, 2048, false));
+        assert!(linear_prefers_narrow(256, 1536, false));
+        assert!(!linear_prefers_narrow(256, 2048, false));
+        assert!(linear_prefers_narrow(17, 24, false));
         assert_eq!(gemm_tile_override(), None, "tests must not inherit a forced tile");
     }
 
