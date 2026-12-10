@@ -2,6 +2,10 @@
 
 **Speaker diarization in Rust with wgpu.**
 
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/nemotron3-diarization-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/nemotron3-diarization-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/nemotron3-diarization-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/nemotron3-diarization-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/nemotron3-diarization-wgpu?style=flat-square&color=16a34a)](LICENSE)
+
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#install) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#install) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#install)
+
 **English** · [简体中文](README.zh-CN.md)
 
 A lightweight, cross-platform Rust implementation of [Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization), using [wgpu](https://github.com/gfx-rs/wgpu) for GPU acceleration. Hand-written CPU + wgpu inference — no Python, no torch, no CUDA toolkit.
@@ -62,7 +66,7 @@ diarize meeting.wav --mode offline --gpu --model ./Nemotron-3-Diarization
 | `--model <dir>` | Directory holding `model.safetensors` |
 | `--out <file>` | Write the JSON report to a file instead of stdout |
 
-Input is 16 kHz audio. `.wav` (16-bit PCM or float32, any channel count — downmixed to mono) and `.npy` are both accepted. The report carries the speaker segments plus per-run statistics (`rtfx`, `forward_s`, `cache_frames`, `num_speakers`, …).
+Input is 16 kHz audio. `.wav` (16-bit PCM or float32, any channel count — downmixed to mono) and `.npy` are both accepted. The report carries the speaker segments plus per-run statistics (`rtfx`, `forward_s`, `cache_frames`, `num_speakers`, …). Offline mode has no duration limit: hour-long recordings are processed window by window.
 
 ### Modes
 
@@ -74,23 +78,6 @@ Input is 16 kHz audio. `.wav` (16-bit PCM or float32, any channel count — down
 | `ultra_low_latency` | 3 | 320 ms |
 
 All four produce the same frame count. They differ in how much right-context each frame sees, so the streaming modes trade a little accuracy for latency.
-
-### Accuracy
-
-This is a **port**, not a re-implementation: it loads the same `model.safetensors` and reproduces the official transformers output.
-
-Validated against the official PyTorch CUDA runtime over a curated test set — 10 files covering 2/3/4 speakers, 0–61% overlap, Chinese and English, telephone band-pass and SNR-8 dB reverb, plus a 34.4-minute recording:
-
-| | result |
-|---|---|
-| mode-runs compared | **40 / 40** (10 files × 4 modes) |
-| segments IDENTICAL | **40 / 40** |
-| `sigmoid(logit) > 0.5` decision flips | **0** (including 206 553 frames of the 34.4-min clip) |
-| worst per-logit `maxdiff` | **1.041e-3** (tolerance 2e-2 — a 19× margin) |
-
-The speaker timeline re-derived from the logits matches the reference segment for segment, and no frame's diarization verdict ever flips.
-
-Offline has no duration limit: the recording is embedded window by window instead of being materialised whole, so hour-long meetings work unchanged.
 
 ### Library
 
@@ -112,24 +99,6 @@ let out = model.run_streaming(&samples_16k_mono, StreamingMode::UltraLowLatency)
 ```
 
 `Model::load` gives the same API on the pure-Rust CPU path. See `cargo doc` for the full surface.
-
-### Verification
-
-`frame_check` runs a clip through the engine and diffs it against reference logits produced by the official PyTorch implementation:
-
-```bash
-FRAME_CHECK_GPU=1 cargo run --release --bin frame_check <reference-dir> <file-stem> <model-dir>
-```
-
-It reports, per mode, the worst per-logit `maxdiff`, the number of `sigmoid > 0.5` decision flips, and whether the re-derived segments are `IDENTICAL`. Three gates must hold: `maxdiff < 2e-2`, `flips == 0`, segments `IDENTICAL`.
-
-> `FRAME_CHECK_GPU=1` is not optional. It selects the GPU path (`Model::load_gpu`); without it the binary quietly runs the CPU path, and the only symptom is that it becomes roughly 40× slower.
-
-`gpu_check` goes one level down and probes individual kernels — GEMM, attention, QKV, rope, softmax, and the encoder's range embedding. `front_end_check`, `encoder_check`, `head_check` and `compress_check` cover the stages in between.
-
-`export_cache.py` is the one Python file in this repository. It regenerates the speaker-cache dumps that `head_check` and `compress_check` compare against, and needs PyTorch plus the reference project — so it is not required to build or run the crate.
-
-The reference tree is produced by a separate project that wraps the official transformers code; it is not needed to run inference, only to verify against it.
 
 ### Why wgpu?
 

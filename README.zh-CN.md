@@ -2,6 +2,10 @@
 
 **用 Rust + wgpu 实现的说话人日志分离。**
 
+[![GitHub stars](https://img.shields.io/github/stars/eclipse005/nemotron3-diarization-wgpu?style=flat-square&logo=github&color=f59e0b)](https://github.com/eclipse005/nemotron3-diarization-wgpu/stargazers) [![GitHub forks](https://img.shields.io/github/forks/eclipse005/nemotron3-diarization-wgpu?style=flat-square&logo=github)](https://github.com/eclipse005/nemotron3-diarization-wgpu/network/members) [![License](https://img.shields.io/github/license/eclipse005/nemotron3-diarization-wgpu?style=flat-square&color=16a34a)](LICENSE)
+
+[![Windows](https://img.shields.io/badge/Windows-x64-0078D6?style=flat-square&logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0iI2ZmZiI%2BPHBhdGggZD0iTTAsMEgxMS4zNzdWMTEuMzcySDBaTTEyLjYyMywwSDI0VjExLjM3MkgxMi42MjNaTTAsMTIuNjIzSDExLjM3N1YyNEgwWm0xMi42MjMsMEgyNFYyNEgxMi42MjMiLz48L3N2Zz4%3D)](#安装) [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon-111111?style=flat-square&logo=apple&logoColor=white)](#安装) [![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?style=flat-square&logo=linux&logoColor=111111)](#安装)
+
 [English](README.md) · **简体中文**
 
 基于 [wgpu](https://github.com/gfx-rs/wgpu) 的轻量级、跨平台 Rust 实现，对标官方
@@ -54,7 +58,7 @@ cargo test --release --lib   # 29 个单测
 
 如果你把参考项目作为同级目录检出，`--model` 会自动找到它，可以省略这个参数。
 
-### 快速开始
+### 快速上手
 
 ```bash
 diarize meeting.wav --mode offline --gpu --model ./Nemotron-3-Diarization
@@ -69,7 +73,7 @@ diarize meeting.wav --mode offline --gpu --model ./Nemotron-3-Diarization
 
 输入为 16 kHz 音频。`.wav`（16-bit PCM 或 float32，任意声道数，会下混为单声道）和
 `.npy` 都能读。报告里包含说话人分段，以及每次运行的统计信息
-（`rtfx`、`forward_s`、`cache_frames`、`num_speakers` 等）。
+（`rtfx`、`forward_s`、`cache_frames`、`num_speakers` 等）。`offline` 模式没有时长上限：数小时的录音也是逐窗处理。
 
 ### 运行模式
 
@@ -81,24 +85,6 @@ diarize meeting.wav --mode offline --gpu --model ./Nemotron-3-Diarization
 | `ultra_low_latency` | 3 | 320 毫秒 |
 
 四种模式产出的帧数完全相同，区别在于每一帧能看到多少右侧上下文——流式档位用一点精度换延迟。
-
-### 精度
-
-这是一个**移植**，不是重写：加载同一份 `model.safetensors`，复现官方 transformers 的输出。
-
-在一组精选测试集上与官方 PyTorch CUDA 运行时逐帧对拍——10 个文件，覆盖 2/3/4 说话人、
-0–61% 重叠、中英文、电话带通与 SNR 8 dB 混响，外加一条 34.4 分钟的长录音：
-
-| | 结果 |
-|---|---|
-| 对拍运行次数 | **40 / 40**（10 文件 × 4 模式） |
-| 分段完全一致 | **40 / 40** |
-| `sigmoid(logit) > 0.5` 判决翻转 | **0**（含 34.4 分钟那条的 206 553 帧） |
-| 最大逐 logit 偏差 | **1.041e-3**（容差 2e-2，余量 19 倍） |
-
-从 logits 重新推导出的说话人时间线与参考逐条相同，且没有任何一帧的判决发生翻转。
-
-offline **没有时长上限**：音频按窗口逐段 embed，而不是整段物化在显存里，所以几小时的会议录音可以直接跑。
 
 ### 作为库使用
 
@@ -121,29 +107,7 @@ let out = model.run_streaming(&samples_16k_mono, StreamingMode::UltraLowLatency)
 
 `Model::load` 提供完全相同的 API，走纯 Rust CPU 路径。完整接口见 `cargo doc`。
 
-### 验证
-
-`frame_check` 把一段音频跑过引擎，再与官方 PyTorch 实现产出的参考 logits 逐帧比对：
-
-```bash
-FRAME_CHECK_GPU=1 cargo run --release --bin frame_check <参考目录> <文件名> <模型目录>
-```
-
-它会按模式报告最大逐 logit 偏差、`sigmoid > 0.5` 的判决翻转数，以及重新推导出的分段是否
-`IDENTICAL`。三道门禁必须同时成立：`maxdiff < 2e-2`、`flips == 0`、分段 `IDENTICAL`。
-
-> `FRAME_CHECK_GPU=1` 不是可选项。它决定走 GPU 路径（`Model::load_gpu`）；不加的话程序会
-> 悄悄退回 CPU 路径，唯一的表现就是慢约 40 倍。
-
-`gpu_check` 更细一层，逐个核做对拍——GEMM、attention、QKV、rope、softmax，以及 encoder 的
-区间 embedding。`front_end_check`、`encoder_check`、`head_check`、`compress_check` 覆盖中间的各个阶段。
-
-`export_cache.py` 是本仓库里唯一的 Python 文件，用来重新生成 `head_check` 与 `compress_check`
-所对拍的说话人缓存 dump，需要 PyTorch 和参考项目——所以构建和使用本 crate 都不需要它。
-
-参考树由另一个封装了官方 transformers 代码的项目产出；跑推理不需要它，只有对拍才需要。
-
-### 为什么用 wgpu？
+### 为什么选择 wgpu？
 
 不用 CUDA、ROCm 这类厂商专属运行时，而是把 **wgpu** 当作统一的 GPU 抽象层。
 
@@ -167,7 +131,7 @@ GEMM 核是手写 WGSL。在 sm_61 上，`m = 380` 时可达 1.155 TFLOP/s——
 * [qwen3-asr-wgpu](https://github.com/eclipse005/qwen3-asr-wgpu) — 语音识别
 * [qwen3-aligner-wgpu](https://github.com/eclipse005/qwen3-aligner-wgpu) — 词级时间戳
 
-### 许可
+### 许可证
 
 Apache-2.0，与上游模型保持一致。
 
